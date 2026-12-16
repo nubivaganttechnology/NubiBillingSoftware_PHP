@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Http\Controllers\Api\V1\BusinessController;
 use App\Models\LedgerEntry;
 use App\Models\ReturnAudit;
 use App\Models\ReturnItem;
@@ -10,6 +11,7 @@ use App\Models\StockMovement;
 use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
@@ -43,7 +45,24 @@ class ReturnService
             $dbNow = $now->toDateTimeString();
 
             $businessId = $data['business_id'] ?? $user->defaultBusinessId() ?? 'default_business';
+            if (! $user->canAccessBusiness((string) $businessId)) {
+                throw ValidationException::withMessages([
+                    'business_id' => ['Unauthorized access to the specified business.'],
+                ]);
+            }
             $outletId = $data['outlet_id'] ?? null;
+            if (! empty($outletId) && DB::getSchemaBuilder()->hasTable('outlets')) {
+                $outletOk = DB::table('outlets')
+                    ->where('id', $outletId)
+                    ->where('business_id', $businessId)
+                    ->where('is_deleted', 0)
+                    ->exists();
+                if (! $outletOk) {
+                    throw ValidationException::withMessages([
+                        'outlet_id' => ['The selected outlet does not belong to the authorized business.'],
+                    ]);
+                }
+            }
             $type = $data['type']; // 'sale_return' or 'purchase_return'
             $itemsData = $data['items'] ?? [];
 
@@ -51,8 +70,52 @@ class ReturnService
                 throw ValidationException::withMessages(['items' => 'A return must contain at least one item.']);
             }
 
+            // Verify original bill & party belong to the authorized business
+            $originalBillId = $data['original_bill_id'] ?? null;
+            if (! empty($originalBillId)) {
+                $billTable = $type === 'sale_return' ? 'invoices' : 'purchase_bills';
+                if (DB::getSchemaBuilder()->hasTable($billTable)) {
+                    $billRow = DB::table($billTable)->where('id', $originalBillId)->first();
+                    if (! $billRow || (string) ($billRow->business_id ?? '') !== (string) $businessId) {
+                        throw ValidationException::withMessages([
+                            'original_bill_id' => ['The referenced bill does not belong to the authorized business.'],
+                        ]);
+                    }
+                }
+            }
+
+            $partyId = trim((string) ($data['party_id'] ?? ''));
+            if ($partyId !== '' && $partyId !== 'walk_in') {
+                if ($type === 'sale_return' && DB::getSchemaBuilder()->hasTable('customers')) {
+                    $cust = DB::table('customers')->where('id', $partyId)->where('is_deleted', 0)->first();
+                    if ($cust && (string) ($cust->business_id ?? '') !== (string) $businessId) {
+                        throw ValidationException::withMessages([
+                            'party_id' => ['The referenced customer does not belong to the authorized business.'],
+                        ]);
+                    }
+                } elseif ($type === 'purchase_return' && DB::getSchemaBuilder()->hasTable('suppliers')) {
+                    $sup = DB::table('suppliers')->where('id', $partyId)->where('is_deleted', 0)->first();
+                    if ($sup) {
+                        $supBelongs = ((string) ($sup->business_id ?? '') === (string) $businessId)
+                            || (DB::getSchemaBuilder()->hasTable('supplier_businesses') && DB::table('supplier_businesses')
+                                ->where('business_id', $businessId)
+                                ->where('is_deleted', 0)
+                                ->where(function ($q) use ($partyId, $businessId) {
+                                    $q->where('id', "{$partyId}_{$businessId}")
+                                        ->orWhere('id', 'LIKE', "{$partyId}_%");
+                                })
+                                ->exists());
+                        if (! $supBelongs) {
+                            throw ValidationException::withMessages([
+                                'party_id' => ['The referenced supplier does not belong to the authorized business.'],
+                            ]);
+                        }
+                    }
+                }
+            }
+
             // 2. Validate Over-Return Rejection against original bill items
-            $this->validateReturnableQuantities($type, $itemsData, $data['original_bill_id'] ?? null);
+            $this->validateReturnableQuantities($type, $itemsData, $originalBillId, (string) $businessId);
 
             // 3. Sequential Return Number Generation
             $returnNo = $this->generateReturnNumber($user->id, $businessId, $type);
@@ -102,22 +165,45 @@ class ReturnService
                 $grandTotal += $lineTotal;
 
                 $resolvedProductName = trim((string) ($item['product_name'] ?? ''));
+                $vIdCheck = ! empty($item['variant_id']) ? (string) $item['variant_id'] : null;
+                if ($vIdCheck && str_starts_with($vIdCheck, 'VAR-') && DB::getSchemaBuilder()->hasTable('product_variants')) {
+                    $variantRow = DB::table('product_variants')->where('id', $vIdCheck)->first();
+                    if ($variantRow && isset($variantRow->business_id) && (string) $variantRow->business_id !== (string) $businessId) {
+                        throw ValidationException::withMessages([
+                            'items' => ['Referenced product variant does not belong to the authorized business.'],
+                        ]);
+                    }
+                }
+                if (! empty($item['product_id']) && DB::getSchemaBuilder()->hasTable('products')) {
+                    $prodCheck = DB::table('products')->where('id', $item['product_id'])->first();
+                    if ($prodCheck && isset($prodCheck->business_id) && (string) $prodCheck->business_id !== (string) $businessId) {
+                        throw ValidationException::withMessages([
+                            'items' => ['Referenced product does not belong to the authorized business.'],
+                        ]);
+                    }
+                }
                 if ($resolvedProductName === '' || strcasecmp($resolvedProductName, 'Item') === 0) {
                     $vId = $item['variant_id'] ?? $item['product_id'] ?? null;
                     if ($vId && str_starts_with($vId, 'VAR-')) {
-                        $variant = DB::table('product_variants')->where('id', $vId)->first();
+                        $variant = DB::table('product_variants')
+                            ->where('id', $vId)
+                            ->where('business_id', $businessId)
+                            ->first();
                         if ($variant) {
                             $vp = json_decode((string) $variant->payload, true) ?: [];
                             $vf = $vp['fields'] ?? [];
                             $pName = $vf['productName'] ?? $vf['name'] ?? null;
                             $vName = $vf['variantName'] ?? $vf['displayName'] ?? null;
                             if ($pName) {
-                                $resolvedProductName = $pName . ($vName && $vName !== $pName ? " • {$vName}" : '');
+                                $resolvedProductName = $pName.($vName && $vName !== $pName ? " • {$vName}" : '');
                             }
                         }
                     }
                     if (($resolvedProductName === '' || strcasecmp($resolvedProductName, 'Item') === 0) && ! empty($item['product_id'])) {
-                        $prod = DB::table('products')->where('id', $item['product_id'])->first();
+                        $prod = DB::table('products')
+                            ->where('id', $item['product_id'])
+                            ->where('business_id', $businessId)
+                            ->first();
                         if ($prod) {
                             $pp = json_decode((string) $prod->payload, true) ?: [];
                             $pf = $pp['fields'] ?? [];
@@ -136,7 +222,10 @@ class ReturnService
                 if (! empty($item['original_bill_item_id'])) {
                     $origTable = ($type === 'sale_return') ? 'invoice_items' : 'purchase_bill_items';
                     if (DB::getSchemaBuilder()->hasTable($origTable)) {
-                        $origRow = DB::table($origTable)->where('id', $item['original_bill_item_id'])->first();
+                        $origRow = DB::table($origTable)
+                            ->where('id', $item['original_bill_item_id'])
+                            ->where('business_id', $businessId)
+                            ->first();
                         if ($origRow) {
                             $origP = json_decode((string) ($origRow->payload ?? '{}'), true) ?: [];
                             $origF = $origP['fields'] ?? [];
@@ -180,7 +269,7 @@ class ReturnService
                     'batch_number' => ! empty($item['batch_number']) ? (string) $item['batch_number'] : null,
                     'expiry_date' => ! empty($item['expiry_date']) ? Carbon::parse($item['expiry_date'])->toDateString() : null,
                 ];
-                if (\Illuminate\Support\Facades\Schema::hasColumn('return_items', 'conversion_factor')) {
+                if (Schema::hasColumn('return_items', 'conversion_factor')) {
                     $rowData['unit_symbol'] = $origUnit;
                     $rowData['conversion_factor'] = $convFactor;
                     $rowData['base_quantity'] = $baseQty;
@@ -224,8 +313,8 @@ class ReturnService
                 'created_by' => $user->id,
             ];
 
-            if (\Illuminate\Support\Facades\Schema::hasColumn('returns', 'business_logo_path')) {
-                $logoSnapshot = \App\Http\Controllers\Api\V1\BusinessController::resolveActiveLogoSnapshot($businessId);
+            if (Schema::hasColumn('returns', 'business_logo_path')) {
+                $logoSnapshot = BusinessController::resolveActiveLogoSnapshot($businessId);
                 $returnAttributes['business_logo_url'] = $logoSnapshot['businessLogoUrl'];
                 $returnAttributes['business_logo_path'] = $logoSnapshot['businessLogoPath'];
                 $returnAttributes['business_logo_version'] = $logoSnapshot['businessLogoVersion'];
@@ -233,8 +322,8 @@ class ReturnService
                 $returnAttributes['has_business_logo_snapshot'] = (bool) $logoSnapshot['hasBusinessLogoSnapshot'];
             }
 
-            if (\Illuminate\Support\Facades\Schema::hasColumn('returns', 'business_signature_path')) {
-                $signatureSnapshot = \App\Http\Controllers\Api\V1\BusinessController::resolveActiveSignatureSnapshot($businessId);
+            if (Schema::hasColumn('returns', 'business_signature_path')) {
+                $signatureSnapshot = BusinessController::resolveActiveSignatureSnapshot($businessId);
                 $returnAttributes['business_signature_url'] = $signatureSnapshot['businessSignatureUrl'];
                 $returnAttributes['business_signature_path'] = $signatureSnapshot['businessSignaturePath'];
                 $returnAttributes['business_signature_version'] = $signatureSnapshot['businessSignatureVersion'];
@@ -261,7 +350,7 @@ class ReturnService
             $this->applyLedgerEffects($returnRecord, $user);
 
             // 9. Update returned_qty on original bill items
-            $this->updateOriginalBillReturnedQuantities($type, $calculatedItems);
+            $this->updateOriginalBillReturnedQuantities($type, $calculatedItems, (string) $businessId);
 
             // 10. Audit History Log
             ReturnAudit::create([
@@ -341,7 +430,7 @@ class ReturnService
      *
      * @throws ValidationException
      */
-    protected function validateReturnableQuantities(string $type, array $items, ?string $originalBillId): void
+    protected function validateReturnableQuantities(string $type, array $items, ?string $originalBillId, ?string $businessId = null): void
     {
         if (empty($originalBillId)) {
             // Standalone returns without original bill are allowed
@@ -362,9 +451,17 @@ class ReturnService
             if (! empty($originalItemId)) {
                 $originalItem = null;
                 if ($type === 'sale_return' && DB::getSchemaBuilder()->hasTable('invoice_items')) {
-                    $originalItem = DB::table('invoice_items')->where('id', $originalItemId)->first();
+                    $q = DB::table('invoice_items')->where('id', $originalItemId);
+                    if ($businessId !== null) {
+                        $q->where('business_id', $businessId);
+                    }
+                    $originalItem = $q->first();
                 } elseif ($type === 'purchase_return' && DB::getSchemaBuilder()->hasTable('purchase_bill_items')) {
-                    $originalItem = DB::table('purchase_bill_items')->where('id', $originalItemId)->first();
+                    $q = DB::table('purchase_bill_items')->where('id', $originalItemId);
+                    if ($businessId !== null) {
+                        $q->where('business_id', $businessId);
+                    }
+                    $originalItem = $q->first();
                 }
 
                 if ($originalItem) {
@@ -394,7 +491,11 @@ class ReturnService
                         ]);
                     }
                 } elseif (! empty($originalBillId) && $type === 'sale_return' && DB::getSchemaBuilder()->hasTable('invoices')) {
-                    $inv = DB::table('invoices')->where('id', $originalBillId)->first();
+                    $invQ = DB::table('invoices')->where('id', $originalBillId);
+                    if ($businessId !== null) {
+                        $invQ->where('business_id', $businessId);
+                    }
+                    $inv = $invQ->first();
                     if ($inv && ! empty($inv->payload)) {
                         $invPayload = json_decode($inv->payload, true) ?: [];
                         $invItems = $invPayload['fields']['items'] ?? [];
@@ -519,7 +620,31 @@ class ReturnService
                         // Option 2: Return to New Inventory (Current Operational Stock)
                         $newBalance = $this->adjustStockBalance($businessId, $outletId, $productId, $variantId, $qty);
 
-                        StockMovement::create([
+                        // Restore to original batch if identifiable (Rule 9)
+                        $batchId = $item['batch_id'] ?? null;
+                        if (! $batchId && ! empty($item['original_bill_item_id']) && ! empty($return->original_bill_id)) {
+                            $origMov = DB::table('stock_movements')
+                                ->where('reference_id', $return->original_bill_id)
+                                ->where(function ($q) use ($productId, $variantId) {
+                                    $q->where('product_id', $productId);
+                                    if ($variantId) {
+                                        $q->orWhere('variant_id', $variantId);
+                                    }
+                                })
+                                ->whereNotNull('batch_id')
+                                ->orderByDesc('created_at')
+                                ->first();
+                            if ($origMov) {
+                                $batchId = $origMov->batch_id;
+                            }
+                        }
+
+                        if ($batchId) {
+                            $stockSvc = new InventoryStockService;
+                            $stockSvc->restoreBatchStock($batchId, $qty);
+                        }
+
+                        $movData = [
                             'id' => (string) Str::uuid(),
                             'business_id' => $businessId,
                             'outlet_id' => $outletId,
@@ -541,6 +666,7 @@ class ReturnService
                                     'reason' => "Sales Return {$return->return_no} restocked",
                                     'productId' => $variantId ?? $productId,
                                     'variantId' => $variantId,
+                                    'batchId' => $batchId,
                                     'qtyBase' => (int) round($qty * 1000.0),
                                     'balanceAfter' => (int) $newBalance,
                                     'outletId' => $outletId,
@@ -550,7 +676,11 @@ class ReturnService
                                     'createdAt' => now()->toIso8601String(),
                                 ],
                             ],
-                        ]);
+                        ];
+                        if (Schema::hasColumn('stock_movements', 'batch_id') && $batchId) {
+                            $movData['batch_id'] = $batchId;
+                        }
+                        StockMovement::create($movData);
                     }
                 } else {
                     // Damaged/Expired or no restock: log as wastage without increasing sellable stock
@@ -646,7 +776,7 @@ class ReturnService
                         ->where('is_deleted', 0)
                         ->where(function ($q) use ($return) {
                             $q->whereRaw("JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.purchaseBillId')) = ?", [$return->original_bill_id])
-                              ->orWhere('id', 'LIKE', "%{$return->original_bill_id}%");
+                                ->orWhere('id', 'LIKE', "%{$return->original_bill_id}%");
                         })
                         ->first();
                     if ($histBatch) {
@@ -923,39 +1053,39 @@ class ReturnService
                     // Re-add stock that was returned to supplier (+qty)
                     $newBalance = $this->adjustStockBalance($businessId, $outletId, $productId, $variantId, $qty);
 
-                StockMovement::create([
-                    'id' => (string) Str::uuid(),
-                    'business_id' => $businessId,
-                    'outlet_id' => $outletId,
-                    'product_id' => $productId,
-                    'variant_id' => $variantId,
-                    'type' => 'adjustment',
-                    'qty_change' => $qty,
-                    'balance_after' => $newBalance / 1000.0,
-                    'reference_type' => 'return',
-                    'reference_id' => $return->id,
-                    'condition' => $item->condition,
-                    'note' => "Cancellation of Purchase Return {$return->return_no} (Stock restored)",
-                    'created_by' => $user->id,
-                    'payload' => [
-                        'fields' => [
-                            'type' => 'RETURN',
-                            'reason' => "Cancellation of Purchase Return {$return->return_no} (Stock restored)",
-                            'productId' => $variantId ?? $productId,
-                            'variantId' => $variantId,
-                            'qtyBase' => (int) round($qty * 1000.0),
-                            'balanceAfter' => (int) $newBalance,
-                            'outletId' => $outletId,
-                            'businessId' => $businessId,
-                            'referenceId' => $return->id,
-                            'createdAt' => now()->toIso8601String(),
+                    StockMovement::create([
+                        'id' => (string) Str::uuid(),
+                        'business_id' => $businessId,
+                        'outlet_id' => $outletId,
+                        'product_id' => $productId,
+                        'variant_id' => $variantId,
+                        'type' => 'adjustment',
+                        'qty_change' => $qty,
+                        'balance_after' => $newBalance / 1000.0,
+                        'reference_type' => 'return',
+                        'reference_id' => $return->id,
+                        'condition' => $item->condition,
+                        'note' => "Cancellation of Purchase Return {$return->return_no} (Stock restored)",
+                        'created_by' => $user->id,
+                        'payload' => [
+                            'fields' => [
+                                'type' => 'RETURN',
+                                'reason' => "Cancellation of Purchase Return {$return->return_no} (Stock restored)",
+                                'productId' => $variantId ?? $productId,
+                                'variantId' => $variantId,
+                                'qtyBase' => (int) round($qty * 1000.0),
+                                'balanceAfter' => (int) $newBalance,
+                                'outletId' => $outletId,
+                                'businessId' => $businessId,
+                                'referenceId' => $return->id,
+                                'createdAt' => now()->toIso8601String(),
+                            ],
                         ],
-                    ],
-                ]);
+                    ]);
+                }
             }
         }
     }
-}
 
     /**
      * Compensating ledger reversals on cancellation.
@@ -1015,7 +1145,7 @@ class ReturnService
      *
      * @param  array<int, array<string, mixed>>  $items
      */
-    protected function updateOriginalBillReturnedQuantities(string $type, array $items): void
+    protected function updateOriginalBillReturnedQuantities(string $type, array $items, ?string $businessId = null): void
     {
         foreach ($items as $item) {
             $originalItemId = $item['original_bill_item_id'] ?? null;
@@ -1025,7 +1155,11 @@ class ReturnService
                 $tableName = ($type === 'sale_return') ? 'invoice_items' : 'purchase_bill_items';
 
                 if (DB::getSchemaBuilder()->hasTable($tableName)) {
-                    $row = DB::table($tableName)->where('id', $originalItemId)->first();
+                    $q = DB::table($tableName)->where('id', $originalItemId);
+                    if ($businessId !== null) {
+                        $q->where('business_id', $businessId);
+                    }
+                    $row = $q->first();
                     if ($row) {
                         $updateData = [];
                         if (DB::getSchemaBuilder()->hasColumn($tableName, 'returned_qty')) {
@@ -1041,7 +1175,11 @@ class ReturnService
                         }
 
                         if (! empty($updateData)) {
-                            DB::table($tableName)->where('id', $originalItemId)->update($updateData);
+                            $updQ = DB::table($tableName)->where('id', $originalItemId);
+                            if ($businessId !== null) {
+                                $updQ->where('business_id', $businessId);
+                            }
+                            $updQ->update($updateData);
                         }
                     }
                 }
@@ -1065,7 +1203,10 @@ class ReturnService
             $qty = (float) $item->qty_returned;
 
             if (! empty($originalItemId)) {
-                $row = DB::table($tableName)->where('id', $originalItemId)->first();
+                $row = DB::table($tableName)
+                    ->where('id', $originalItemId)
+                    ->where('business_id', $return->business_id)
+                    ->first();
                 if ($row) {
                     $updateData = [];
                     if (DB::getSchemaBuilder()->hasColumn($tableName, 'returned_qty')) {
@@ -1081,7 +1222,10 @@ class ReturnService
                     }
 
                     if (! empty($updateData)) {
-                        DB::table($tableName)->where('id', $originalItemId)->update($updateData);
+                        DB::table($tableName)
+                            ->where('id', $originalItemId)
+                            ->where('business_id', $return->business_id)
+                            ->update($updateData);
                     }
                 }
             }
@@ -1127,16 +1271,16 @@ class ReturnService
                 'updated_at' => Carbon::now()->toDateTimeString(),
                 'payload' => json_encode($payload),
             ];
-            if (\Illuminate\Support\Facades\Schema::hasColumn('stock_balances', 'quantity_on_hand')) {
+            if (Schema::hasColumn('stock_balances', 'quantity_on_hand')) {
                 $sbUp['quantity_on_hand'] = $newStock / 1000.0;
             }
-            if (\Illuminate\Support\Facades\Schema::hasColumn('stock_balances', 'product_id') && empty($row->product_id) && $productId !== '') {
+            if (Schema::hasColumn('stock_balances', 'product_id') && empty($row->product_id) && $productId !== '') {
                 $sbUp['product_id'] = $productId;
             }
-            if (\Illuminate\Support\Facades\Schema::hasColumn('stock_balances', 'variant_id')) {
+            if (Schema::hasColumn('stock_balances', 'variant_id')) {
                 $sbUp['variant_id'] = $canonicalVariantId;
             }
-            if (\Illuminate\Support\Facades\Schema::hasColumn('stock_balances', 'inventory_behaviour')) {
+            if (Schema::hasColumn('stock_balances', 'inventory_behaviour')) {
                 $sbUp['inventory_behaviour'] = $behaviour;
             }
             DB::table('stock_balances')->where('id', $row->id)->update($sbUp);
@@ -1158,7 +1302,7 @@ class ReturnService
                         'updated_at' => Carbon::now()->toDateTimeString(),
                         'payload' => json_encode($ep),
                     ];
-                    if (\Illuminate\Support\Facades\Schema::hasColumn('stock_balances', 'quantity_on_hand')) {
+                    if (Schema::hasColumn('stock_balances', 'quantity_on_hand')) {
                         $extraUpd['quantity_on_hand'] = 0;
                     }
                     DB::table('stock_balances')->where('id', $extraRow->id)->update($extraUpd);
@@ -1203,19 +1347,19 @@ class ReturnService
                 'fields' => $balanceFields,
             ]),
         ];
-        if (\Illuminate\Support\Facades\Schema::hasColumn('stock_balances', 'document_path')) {
+        if (Schema::hasColumn('stock_balances', 'document_path')) {
             $insertData['document_path'] = "stock_balances/{$balanceId}";
         }
-        if (\Illuminate\Support\Facades\Schema::hasColumn('stock_balances', 'product_id')) {
+        if (Schema::hasColumn('stock_balances', 'product_id')) {
             $insertData['product_id'] = $productId;
         }
-        if (\Illuminate\Support\Facades\Schema::hasColumn('stock_balances', 'variant_id')) {
+        if (Schema::hasColumn('stock_balances', 'variant_id')) {
             $insertData['variant_id'] = $vId;
         }
-        if (\Illuminate\Support\Facades\Schema::hasColumn('stock_balances', 'inventory_behaviour')) {
+        if (Schema::hasColumn('stock_balances', 'inventory_behaviour')) {
             $insertData['inventory_behaviour'] = $behaviour;
         }
-        if (\Illuminate\Support\Facades\Schema::hasColumn('stock_balances', 'quantity_on_hand')) {
+        if (Schema::hasColumn('stock_balances', 'quantity_on_hand')) {
             $insertData['quantity_on_hand'] = $newStock / 1000.0;
         }
 

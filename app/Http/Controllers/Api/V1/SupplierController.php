@@ -12,6 +12,23 @@ use Illuminate\Support\Str;
 
 class SupplierController extends Controller
 {
+    private function supplierBelongsToBusiness(string $supplierId, ?object $supplierRow, string $businessId): bool
+    {
+        if ($supplierRow && isset($supplierRow->business_id) && (string) $supplierRow->business_id === $businessId) {
+            return true;
+        }
+
+        return DB::table('supplier_businesses')
+            ->where('business_id', $businessId)
+            ->where('is_deleted', 0)
+            ->where(function ($q) use ($supplierId, $businessId) {
+                $q->where('id', "{$supplierId}_{$businessId}")
+                    ->orWhere('id', 'LIKE', "{$supplierId}_%")
+                    ->orWhereRaw("JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.supplierId')) = ?", [$supplierId]);
+            })
+            ->exists();
+    }
+
     /**
      * List suppliers for a business with balance and search filter.
      */
@@ -240,13 +257,17 @@ class SupplierController extends Controller
         // Check relation
         $relRow = DB::table('supplier_businesses')
             ->where('business_id', $businessId)
-            ->where(function ($q) use ($id) {
-                $q->where('id', "{$id}_{$id}")
+            ->where(function ($q) use ($id, $businessId) {
+                $q->where('id', "{$id}_{$businessId}")
                     ->orWhere('id', 'LIKE', "{$id}_%")
                     ->orWhereRaw("JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.supplierId')) = ?", [$id]);
             })
             ->where('is_deleted', 0)
             ->first();
+
+        if (! $relRow && (string) ($row->business_id ?? '') !== (string) $businessId) {
+            return ApiResponse::error('Unauthorized access to this supplier.', 403, null, 'FORBIDDEN');
+        }
 
         $relFields = $relRow ? (json_decode($relRow->payload, true)['fields'] ?? []) : [];
 
@@ -331,8 +352,27 @@ class SupplierController extends Controller
         $preferred = (bool) ($validated['preferred'] ?? false);
 
         // Check duplicate name or GSTIN within this business
+        $businessSupplierIds = DB::table('supplier_businesses')
+            ->where('business_id', $businessId)
+            ->where('is_deleted', 0)
+            ->pluck('payload')
+            ->map(function ($p) {
+                $d = json_decode((string) $p, true) ?: [];
+
+                return $d['fields']['supplierId'] ?? null;
+            })
+            ->filter()
+            ->values()
+            ->all();
+
         $existing = DB::table('suppliers')
             ->where('is_deleted', 0)
+            ->where(function ($q) use ($businessId, $businessSupplierIds) {
+                $q->where('business_id', $businessId);
+                if (! empty($businessSupplierIds)) {
+                    $q->orWhereIn('id', $businessSupplierIds);
+                }
+            })
             ->where(function ($q) use ($name, $gstin, $mobile) {
                 $q->whereRaw("LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.name'))) = ?", [strtolower($name)]);
                 if ($gstin) {
@@ -547,21 +587,53 @@ class SupplierController extends Controller
             'preferred' => 'nullable|boolean',
         ]);
 
-        $row = DB::table('suppliers')->where('id', $id)->first();
+        $user = $request->user();
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
+
+        $row = DB::table('suppliers')->where('id', $id)->where('is_deleted', 0)->first();
         if (! $row) {
             return ApiResponse::error('Supplier not found.', 404, null, 'NOT_FOUND');
         }
 
-        $businessId = $validated['business_id'] ?? $row->business_id;
+        $businessId = trim((string) ($validated['business_id'] ?? $request->header('X-Business-Id') ?? $row->business_id ?? $user->defaultBusinessId() ?? ''));
+        if ($businessId === '' || ! $user->canAccessBusiness($businessId)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+        }
+
+        if (! $this->supplierBelongsToBusiness($id, $row, $businessId)) {
+            return ApiResponse::error('Unauthorized access to this supplier.', 403, null, 'FORBIDDEN');
+        }
+
         $name = trim($validated['name']);
         $mobile = ! empty($validated['mobile']) ? preg_replace('/\D/', '', $validated['mobile']) : (! empty($validated['phone']) ? preg_replace('/\D/', '', $validated['phone']) : null);
         $gstin = ! empty($validated['gstin']) ? strtoupper(trim($validated['gstin'])) : null;
         $email = ! empty($validated['email']) ? strtolower(trim($validated['email'])) : null;
 
-        // Check duplicate on other suppliers
+        // Check duplicate on other suppliers within the same business
+        $businessSupplierIds = DB::table('supplier_businesses')
+            ->where('business_id', $businessId)
+            ->where('is_deleted', 0)
+            ->pluck('payload')
+            ->map(function ($p) {
+                $d = json_decode((string) $p, true) ?: [];
+
+                return $d['fields']['supplierId'] ?? null;
+            })
+            ->filter()
+            ->values()
+            ->all();
+
         $conflict = DB::table('suppliers')
             ->where('id', '!=', $id)
             ->where('is_deleted', 0)
+            ->where(function ($q) use ($businessId, $businessSupplierIds) {
+                $q->where('business_id', $businessId);
+                if (! empty($businessSupplierIds)) {
+                    $q->orWhereIn('id', $businessSupplierIds);
+                }
+            })
             ->where(function ($q) use ($name, $gstin) {
                 $q->whereRaw("LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.name'))) = ?", [strtolower($name)]);
                 if ($gstin) {
@@ -715,35 +787,58 @@ class SupplierController extends Controller
         }
 
         $user = $request->user();
-        if ($user && ! $user->isAdmin()) {
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
+
+        $accessibleBusinessIds = $user->isAdmin() ? null : $user->accessibleBusinessIds();
+        if ($accessibleBusinessIds !== null) {
             $linkedAccessible = DB::table('supplier_businesses')
-                ->whereIn('business_id', $user->accessibleBusinessIds())
+                ->whereIn('business_id', $accessibleBusinessIds)
                 ->where('is_deleted', 0)
                 ->where(function ($query) use ($id) {
                     $query->where('id', 'LIKE', "{$id}_%")
                         ->orWhereRaw("JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.supplierId')) = ?", [$id]);
                 })
                 ->exists();
-            if (! $linkedAccessible) {
+            $ownsSupplierRow = isset($supplier->business_id) && $user->canAccessBusiness((string) $supplier->business_id);
+            if (! $linkedAccessible && ! $ownsSupplierRow) {
                 return ApiResponse::error('Unauthorized to delete this supplier.', 403, null, 'FORBIDDEN');
             }
         }
 
-        DB::transaction(function () use ($id) {
-            DB::table('suppliers')->where('id', $id)->update([
+        DB::transaction(function () use ($id, $accessibleBusinessIds) {
+            $relQuery = DB::table('supplier_businesses')
+                ->where(function ($query) use ($id) {
+                    $query->where('id', 'LIKE', "{$id}_%")
+                        ->orWhereRaw("JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.supplierId')) = ?", [$id]);
+                });
+
+            if ($accessibleBusinessIds !== null) {
+                $relQuery->whereIn('business_id', $accessibleBusinessIds);
+            }
+
+            $relQuery->update([
                 'is_deleted' => 1,
                 'status' => 'INACTIVE',
                 'updated_at' => now(),
             ]);
 
-            DB::table('supplier_businesses')
-                ->where('id', 'LIKE', "{$id}_%")
-                ->orWhereRaw("JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.supplierId')) = ?", [$id])
-                ->update([
+            $remainingActiveLinks = DB::table('supplier_businesses')
+                ->where('is_deleted', 0)
+                ->where(function ($query) use ($id) {
+                    $query->where('id', 'LIKE', "{$id}_%")
+                        ->orWhereRaw("JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.supplierId')) = ?", [$id]);
+                })
+                ->exists();
+
+            if (! $remainingActiveLinks) {
+                DB::table('suppliers')->where('id', $id)->update([
                     'is_deleted' => 1,
                     'status' => 'INACTIVE',
                     'updated_at' => now(),
                 ]);
+            }
         });
 
         return ApiResponse::success(null, 'Supplier deleted successfully.');
@@ -761,8 +856,13 @@ class SupplierController extends Controller
             $businessId = $user ? $user->defaultBusinessId() : null;
         }
 
-        if (! $businessId || ($user && ! $user->canAccessBusiness($businessId))) {
+        if (! $businessId || ! $user || ! $user->canAccessBusiness($businessId)) {
             return ApiResponse::error('Unauthorized access to this supplier ledger or invalid business.', 403, null, 'FORBIDDEN');
+        }
+
+        $supplierRow = DB::table('suppliers')->where('id', $id)->first();
+        if (! $supplierRow || ! $this->supplierBelongsToBusiness($id, $supplierRow, (string) $businessId)) {
+            return ApiResponse::error('Unauthorized access to this supplier ledger.', 403, null, 'FORBIDDEN');
         }
 
         // Auto-backfill any purchase_bills for this supplier that might be missing from supplier_ledger_entries
@@ -963,10 +1063,26 @@ class SupplierController extends Controller
     /** List approved bills with an outstanding supplier balance. */
     public function outstandingBills(Request $request, string $id): JsonResponse
     {
+        $user = $request->user();
         $businessId = (string) ($request->query('business_id') ?? $request->input('business_id', ''));
         $outletId = (string) ($request->query('outlet_id') ?? $request->input('outlet_id', ''));
         if ($businessId === '' || $outletId === '') {
             return ApiResponse::error('A business and outlet context are required.', 422, null, 'WORKSPACE_REQUIRED');
+        }
+        if (! $user || ! $user->canAccessBusiness($businessId)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+        }
+        $outletExists = DB::table('outlets')
+            ->where('id', $outletId)
+            ->where('business_id', $businessId)
+            ->where('is_deleted', 0)
+            ->exists();
+        if (! $outletExists) {
+            return ApiResponse::error('Outlet does not belong to this business.', 403, null, 'FORBIDDEN');
+        }
+        $supplierRow = DB::table('suppliers')->where('id', $id)->first();
+        if (! $supplierRow || ! $this->supplierBelongsToBusiness($id, $supplierRow, $businessId)) {
+            return ApiResponse::error('Unauthorized access to this supplier.', 403, null, 'FORBIDDEN');
         }
         $supplierBusinessId = "{$id}_{$businessId}";
         $query = DB::table('purchase_bills')
@@ -1018,11 +1134,36 @@ class SupplierController extends Controller
 
         $businessId = $validated['business_id'];
         $user = $request->user();
-        if ($user && ! $user->canAccessBusiness($businessId)) {
+        if (! $user || ! $user->canAccessBusiness($businessId)) {
             return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
         }
-        $outletId = $validated['outlet_id'] ?? '';
+        $outletId = (string) ($validated['outlet_id'] ?? '');
+        if ($outletId !== '') {
+            $outletExists = DB::table('outlets')
+                ->where('id', $outletId)
+                ->where('business_id', $businessId)
+                ->where('is_deleted', 0)
+                ->exists();
+            if (! $outletExists) {
+                return ApiResponse::error('Outlet does not belong to this business.', 403, null, 'FORBIDDEN');
+            }
+        }
+        $supplierRow = DB::table('suppliers')->where('id', $id)->first();
+        if (! $supplierRow || ! $this->supplierBelongsToBusiness($id, $supplierRow, $businessId)) {
+            return ApiResponse::error('Supplier does not belong to this business.', 403, null, 'FORBIDDEN');
+        }
         $purchaseBillId = $request->input('purchase_bill_id') ?? $request->input('purchaseBillId');
+        if ($purchaseBillId) {
+            $pbExists = DB::table('purchase_bills')
+                ->where('id', $purchaseBillId)
+                ->where('business_id', $businessId)
+                ->where('is_deleted', 0)
+                ->where('payload->fields->supplierBusinessId', "{$id}_{$businessId}")
+                ->exists();
+            if (! $pbExists) {
+                return ApiResponse::error('Purchase bill does not belong to this supplier and business.', 403, null, 'FORBIDDEN');
+            }
+        }
         $amount = (int) $validated['amount'];
         $mode = $validated['payment_mode'] ?? 'CASH';
         $refNo = $validated['reference_no'] ?? null;

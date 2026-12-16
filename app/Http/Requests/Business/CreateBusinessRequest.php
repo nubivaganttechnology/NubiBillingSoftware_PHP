@@ -3,6 +3,8 @@
 namespace App\Http\Requests\Business;
 
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\Validator;
 
 class CreateBusinessRequest extends FormRequest
 {
@@ -13,11 +15,19 @@ class CreateBusinessRequest extends FormRequest
 
     public function rules(): array
     {
+        $businessTypeId = $this->input('business_type_id') ?? $this->input('businessTypeId');
+        $activeSubtype = Rule::exists('business_subtype_masters', 'id')
+            ->where('business_type_id', $businessTypeId)
+            ->whereIn('status', ['active', 'ACTIVE'])
+            ->where('is_deleted', 0);
+
         return [
             'business_name' => ['sometimes', 'required', 'string', 'min:2', 'max:100'],
             'businessName' => ['sometimes', 'required', 'string', 'min:2', 'max:100'],
             'business_type_id' => ['sometimes', 'required', 'string'],
             'businessTypeId' => ['sometimes', 'required', 'string'],
+            'business_sub_type_id' => ['sometimes', 'nullable', 'string', $activeSubtype],
+            'businessSubTypeId' => ['sometimes', 'nullable', 'string', $activeSubtype],
             'email' => ['required', 'string', 'email'],
             'phone' => ['required', 'string', 'min:10', 'max:15'],
             'address' => ['required', 'string', 'min:3'],
@@ -26,6 +36,18 @@ class CreateBusinessRequest extends FormRequest
             'logo_base64' => ['nullable', 'string'],
             'logo_url' => ['nullable', 'string'],
         ];
+    }
+
+    public function withValidator(Validator $validator): void
+    {
+        $validator->after(function (Validator $validator): void {
+            $snakeCaseId = $this->input('business_sub_type_id');
+            $camelCaseId = $this->input('businessSubTypeId');
+
+            if ($snakeCaseId !== null && $camelCaseId !== null && $snakeCaseId !== $camelCaseId) {
+                $validator->errors()->add('business_sub_type_id', 'The business subtype identifiers must match.');
+            }
+        });
     }
 
     public function messages(): array
@@ -51,5 +73,12 @@ class CreateBusinessRequest extends FormRequest
     public function getBusinessTypeId(): string
     {
         return (string) ($this->input('business_type_id') ?? $this->input('businessTypeId'));
+    }
+
+    public function getBusinessSubTypeId(): ?string
+    {
+        $businessSubTypeId = $this->input('business_sub_type_id') ?? $this->input('businessSubTypeId');
+
+        return $businessSubTypeId === null ? null : (string) $businessSubTypeId;
     }
 }

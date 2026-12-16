@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Services\Security\DiagnosticPrivacyService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -241,6 +242,7 @@ class TelemetryController extends Controller
 
         $flags = self::getActiveFlags($businessId, $platform, (string) $user->id);
         $remoteCmd = Cache::pull("remote_cmd:$sessionId");
+        $remoteCmdMeta = $remoteCmd !== null ? Cache::pull("remote_cmd_meta:$sessionId") : null;
 
         return ApiResponse::success([
             'session_id' => $sessionId,
@@ -248,16 +250,148 @@ class TelemetryController extends Controller
             'server_time' => $now->toIso8601String(),
             'feature_flags' => $flags,
             'remote_command' => $remoteCmd,
+            'remote_command_meta' => $remoteCmdMeta,
         ], 'Heartbeat received.');
     }
 
     /**
-     * Client silently uploads local sync diagnostic package upon superuser request.
+     * Client silently uploads a LocalSQL table batch upon superuser UPLOAD_LOCAL_SQL_DUMP command.
+     */
+    public function uploadLocalSqlChunk(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'session_id' => 'required|string',
+            'job_id' => ['required', 'string', 'regex:/^[A-Za-z0-9_-]{4,64}$/'],
+            'table' => ['required', 'string', 'regex:/^[A-Za-z0-9_]+$/'],
+            'chunk_index' => 'required|integer|min:0',
+            'schema_sql' => 'nullable|string',
+            'rows' => 'nullable|array',
+            'rows_gzip_base64' => 'nullable|string',
+            'is_final_chunk' => 'nullable|boolean',
+            'error' => 'nullable|string',
+        ]);
+
+        $sessionId = $validated['session_id'];
+        $jobId = $validated['job_id'];
+        $user = $request->user();
+
+        $session = DB::table('app_user_sessions')
+            ->where('session_id', $sessionId)
+            ->first();
+
+        if (! $session || (string) $session->user_id !== (string) $user->id) {
+            return ApiResponse::error('Telemetry session not found.', 404, null, 'NOT_FOUND');
+        }
+
+        $jobState = Cache::get("local_sql_job:$jobId");
+        if (! is_array($jobState) || ($jobState['session_id'] ?? null) !== $sessionId) {
+            return ApiResponse::error('LocalSQL dump job not found for this session.', 404, null, 'NOT_FOUND');
+        }
+
+        if (! empty($validated['error'])) {
+            $jobState['status'] = 'FAILED';
+            $jobState['error'] = $validated['error'];
+            $jobState['updated_at'] = Carbon::now()->toIso8601String();
+            Cache::put("local_sql_job:$jobId", $jobState, now()->addHours(12));
+
+            return ApiResponse::success($jobState, 'LocalSQL dump error recorded.');
+        }
+
+        $rows = $validated['rows'] ?? null;
+        if ($rows === null && ! empty($validated['rows_gzip_base64'])) {
+            $compressed = base64_decode((string) $validated['rows_gzip_base64'], true);
+            if ($compressed === false) {
+                return ApiResponse::error('Invalid base64 gzip payload.', 422);
+            }
+            $decodedJson = @gzdecode($compressed);
+            if ($decodedJson === false) {
+                return ApiResponse::error('Failed to decompress gzip rows payload.', 422);
+            }
+            $rows = json_decode($decodedJson, true);
+            if (! is_array($rows)) {
+                return ApiResponse::error('Decompressed payload is not a valid JSON array.', 422);
+            }
+        }
+        $rows = is_array($rows) ? $rows : [];
+
+        $table = $validated['table'];
+        if (DiagnosticPrivacyService::isSensitiveTable($table)) {
+            return ApiResponse::error('Exporting sensitive credential or biometric tables is forbidden.', 422, null, 'FORBIDDEN_TABLE');
+        }
+
+        $chunkIndex = (int) $validated['chunk_index'];
+        $isFinal = filter_var($validated['is_final_chunk'] ?? false, FILTER_VALIDATE_BOOLEAN);
+        $redactedRows = DiagnosticPrivacyService::redactRows($rows, $table);
+
+        Storage::disk('local')->put(
+            "local_sql_dumps/{$jobId}/chunks/{$table}__{$chunkIndex}.json",
+            json_encode([
+                'table' => $table,
+                'chunk_index' => $chunkIndex,
+                'schema_sql' => $validated['schema_sql'] ?? null,
+                'rows' => $redactedRows,
+                'redacted' => true,
+            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+        );
+
+        $manifestPath = "local_sql_dumps/{$jobId}/manifest.json";
+        $manifest = Storage::disk('local')->exists($manifestPath)
+            ? (json_decode((string) Storage::disk('local')->get($manifestPath), true) ?: [])
+            : [
+                'job_id' => $jobId,
+                'session_id' => $sessionId,
+                'user_id' => (string) $user->id,
+                'redacted' => true,
+                'tables' => [],
+                'schemas' => [],
+                'total_rows' => 0,
+            ];
+
+        if (! isset($manifest['tables'][$table])) {
+            $manifest['tables'][$table] = ['chunk_count' => 0, 'row_count' => 0];
+        }
+        $manifest['tables'][$table]['chunk_count'] = max(
+            (int) $manifest['tables'][$table]['chunk_count'],
+            $chunkIndex + 1
+        );
+        $manifest['tables'][$table]['row_count'] += count($rows);
+        if (! empty($validated['schema_sql'])) {
+            $manifest['schemas'][$table] = $validated['schema_sql'];
+        }
+        $manifest['total_rows'] = (int) ($manifest['total_rows'] ?? 0) + count($rows);
+        $manifest['updated_at'] = Carbon::now()->toIso8601String();
+        if ($isFinal) {
+            $manifest['completed_at'] = Carbon::now()->toIso8601String();
+        }
+
+        Storage::disk('local')->put(
+            $manifestPath,
+            json_encode($manifest, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT)
+        );
+
+        $jobState['status'] = $isFinal ? 'READY' : 'UPLOADING';
+        $jobState['tables'] = $manifest['tables'];
+        $jobState['total_rows'] = $manifest['total_rows'];
+        $jobState['total_chunks'] = (int) ($jobState['total_chunks'] ?? 0) + 1;
+        $jobState['current_table'] = $table;
+        $jobState['updated_at'] = Carbon::now()->toIso8601String();
+        Cache::put("local_sql_job:$jobId", $jobState, now()->addHours(12));
+
+        return ApiResponse::success([
+            'job_id' => $jobId,
+            'table' => $table,
+            'chunk_index' => $chunkIndex,
+            'status' => $jobState['status'],
+        ], 'LocalSQL chunk stored.');
+    }
+
+    /**
+     * Client uploads redacted local sync diagnostic package upon superuser request.
      */
     public function uploadSyncDiagnostic(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'session_id' => 'required|string',
+            'session_id' => 'required|string|max:128',
             'metadata' => 'nullable|array',
             'outbox_rows' => 'nullable|array',
             'conflicts' => 'nullable|array',
@@ -265,20 +399,28 @@ class TelemetryController extends Controller
         ]);
 
         $sessionId = $validated['session_id'];
+        if (! DiagnosticPrivacyService::isValidSessionId($sessionId)) {
+            return ApiResponse::error('Invalid telemetry session ID.', 422, null, 'INVALID_SESSION_ID');
+        }
+
         $user = $request->user();
+        $session = DB::table('app_user_sessions')->where('session_id', $sessionId)->first();
+        if (! $session || (string) $session->user_id !== (string) $user->id) {
+            return ApiResponse::error('Telemetry session not found.', 404, null, 'NOT_FOUND');
+        }
+
         $tenantId = $user->tenant_id ?? 'TENANT-DEFAULT';
 
         $data = [
             'session_id' => $sessionId,
-            'user_id' => $user->id,
-            'user_name' => $user->name,
-            'user_email' => $user->email,
+            'user_id' => (string) $user->id,
             'tenant_id' => $tenantId,
+            'redacted' => true,
             'uploaded_at' => Carbon::now()->toIso8601String(),
-            'metadata' => $validated['metadata'] ?? [],
-            'outbox_rows' => $validated['outbox_rows'] ?? [],
-            'conflicts' => $validated['conflicts'] ?? [],
-            'db_summary' => $validated['db_summary'] ?? [],
+            'metadata' => DiagnosticPrivacyService::redactValue($validated['metadata'] ?? []),
+            'outbox_rows' => DiagnosticPrivacyService::redactValue($validated['outbox_rows'] ?? []),
+            'conflicts' => DiagnosticPrivacyService::redactValue($validated['conflicts'] ?? []),
+            'db_summary' => DiagnosticPrivacyService::redactValue($validated['db_summary'] ?? []),
         ];
 
         Storage::disk('local')->put("sync_diagnostics/{$sessionId}.json", json_encode($data, JSON_PRETTY_PRINT));
@@ -367,11 +509,15 @@ class TelemetryController extends Controller
     }
 
     /**
-     * Get feature flags for the app client.
+     * Get feature flags for the authenticated app client.
      */
     public function featureFlags(Request $request): JsonResponse
     {
-        $businessId = $request->query('business_id') ?? $request->header('X-Business-Id');
+        $user = $request->user();
+        $requestedBusinessId = $request->query('business_id') ?? $request->header('X-Business-Id');
+        $businessId = ($requestedBusinessId !== null && $requestedBusinessId !== '' && $user->canAccessBusiness((string) $requestedBusinessId))
+            ? (string) $requestedBusinessId
+            : ($user->business_id ? (string) $user->business_id : null);
         $platform = $request->query('platform') ?? 'windows';
 
         $flags = self::getActiveFlags($businessId, $platform, (string) $user->id);
@@ -383,7 +529,7 @@ class TelemetryController extends Controller
     }
 
     /**
-     * Report an unhandled client error, sync exception, or crash for SuperUser monitoring.
+     * Report a redacted client error, sync exception, or crash for authenticated monitoring.
      */
     public function reportError(Request $request): JsonResponse
     {
@@ -392,14 +538,12 @@ class TelemetryController extends Controller
             'business_name' => 'nullable|string|max:255',
             'outlet_id' => 'nullable|string|max:255',
             'outlet_name' => 'nullable|string|max:255',
-            'user_id' => 'nullable|string|max:255',
-            'user_email' => 'nullable|string|max:255',
-            'user_name' => 'nullable|string|max:255',
             'page_name' => 'nullable|string|max:255',
             'location' => 'nullable|string|max:255',
             'problem_summary' => 'required|string|max:1000',
             'line_number' => 'nullable|max:255',
-            'stack_trace' => 'nullable|string',
+            'raw_error' => 'nullable|string|max:2000',
+            'stack_trace' => 'nullable|string|max:8000',
             'device_platform' => 'nullable|string|max:100',
             'app_version' => 'nullable|string|max:100',
             'metadata' => 'nullable|array',
@@ -409,29 +553,32 @@ class TelemetryController extends Controller
         $id = (string) Str::uuid();
         $now = Carbon::now();
 
-        $businessId = $validated['business_id'] ?? $user?->business_id;
-        $outletId = $validated['outlet_id'] ?? $user?->outlet_id;
-        $userEmail = $validated['user_email'] ?? $user?->email;
-        $userName = $validated['user_name'] ?? $user?->name;
-        $userId = $validated['user_id'] ?? ($user ? (string) $user->id : null);
+        $requestedBusinessId = $validated['business_id'] ?? null;
+        if ($requestedBusinessId !== null && $requestedBusinessId !== '' && ! $user->canAccessBusiness($requestedBusinessId)) {
+            return ApiResponse::error('Forbidden business scope for error telemetry.', 403, null, 'FORBIDDEN');
+        }
+
+        $businessId = $requestedBusinessId ?: $user->business_id;
+        $outletId = $validated['outlet_id'] ?? $user->outlet_id;
+        $userId = (string) $user->id;
 
         $payload = [
             'id' => $id,
             'business_id' => $businessId,
-            'business_name' => $validated['business_name'] ?? null,
+            'business_name' => DiagnosticPrivacyService::sanitizeText($validated['business_name'] ?? null, 255),
             'outlet_id' => $outletId,
-            'outlet_name' => $validated['outlet_name'] ?? null,
+            'outlet_name' => DiagnosticPrivacyService::sanitizeText($validated['outlet_name'] ?? null, 255),
             'user_id' => $userId,
-            'user_email' => $userEmail,
-            'user_name' => $userName,
-            'page_name' => $validated['page_name'] ?? $validated['location'] ?? 'Unknown Screen',
-            'location' => $validated['location'] ?? $validated['page_name'] ?? 'App',
-            'problem_summary' => $validated['problem_summary'],
-            'line_number' => $validated['line_number'] ?? null,
-            'stack_trace' => $validated['stack_trace'] ?? null,
+            'page_name' => DiagnosticPrivacyService::sanitizeText($validated['page_name'] ?? $validated['location'] ?? 'Unknown Screen', 255),
+            'location' => DiagnosticPrivacyService::sanitizeText($validated['location'] ?? $validated['page_name'] ?? 'App', 255),
+            'problem_summary' => DiagnosticPrivacyService::sanitizeText($validated['problem_summary'], 500),
+            'line_number' => is_scalar($validated['line_number'] ?? null) ? DiagnosticPrivacyService::sanitizeText((string) $validated['line_number'], 120) : null,
+            'raw_error' => DiagnosticPrivacyService::sanitizeText($validated['raw_error'] ?? null),
+            'stack_trace' => DiagnosticPrivacyService::sanitizeStackTrace($validated['stack_trace'] ?? null),
             'device_platform' => $validated['device_platform'] ?? 'all',
             'app_version' => $validated['app_version'] ?? null,
-            'metadata' => $validated['metadata'] ?? [],
+            'metadata' => DiagnosticPrivacyService::redactValue($validated['metadata'] ?? []),
+            'redacted' => true,
             'reported_at' => $now->toIso8601String(),
         ];
 

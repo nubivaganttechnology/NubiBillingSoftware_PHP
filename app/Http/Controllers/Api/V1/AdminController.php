@@ -11,6 +11,8 @@ use App\Models\User;
 use App\Models\UserDocument;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
@@ -24,6 +26,7 @@ class AdminController extends Controller
     {
         $user = User::findOrFail($id);
         $targetStatus = strtoupper($request->status);
+        $isStaff = strtoupper((string) $user->role) === 'STAFF';
 
         if ($targetStatus === 'ACTIVE') {
             if (! $user->email_verified_at) {
@@ -35,24 +38,26 @@ class AdminController extends Controller
                 );
             }
 
-            $aadhaar = $user->aadhaarDocument;
-            if (! $aadhaar || ! $aadhaar->isApproved()) {
-                return ApiResponse::error(
-                    'Cannot activate user until their Aadhaar card is approved.',
-                    422,
-                    null,
-                    'ACTIVATION_PREREQUISITE_FAILED'
-                );
-            }
+            if (! $isStaff) {
+                $aadhaar = $user->aadhaarDocument;
+                if (! $aadhaar || ! $aadhaar->isApproved()) {
+                    return ApiResponse::error(
+                        'Cannot activate user until their Aadhaar card is approved.',
+                        422,
+                        null,
+                        'ACTIVATION_PREREQUISITE_FAILED'
+                    );
+                }
 
-            $pan = $user->panDocument;
-            if (! $pan || ! $pan->isApproved()) {
-                return ApiResponse::error(
-                    'Cannot activate user until their PAN card is approved.',
-                    422,
-                    null,
-                    'ACTIVATION_PREREQUISITE_FAILED'
-                );
+                $pan = $user->panDocument;
+                if (! $pan || ! $pan->isApproved()) {
+                    return ApiResponse::error(
+                        'Cannot activate user until their PAN card is approved.',
+                        422,
+                        null,
+                        'ACTIVATION_PREREQUISITE_FAILED'
+                    );
+                }
             }
 
             $user->status = 'ACTIVE';
@@ -80,10 +85,43 @@ class AdminController extends Controller
             $user->tokens()->delete();
         }
 
+        if ($isStaff) {
+            $this->syncEmployeeRecordStatus((string) $user->id, $targetStatus === 'ACTIVE' ? 'active' : 'inactive');
+        }
+
         return ApiResponse::success(
             $user->toApiArray(),
             "User status updated to {$user->status}."
         );
+    }
+
+    private function syncEmployeeRecordStatus(string $userId, string $employeeStatus): void
+    {
+        if (! Schema::hasTable('employees')) {
+            return;
+        }
+
+        foreach (DB::table('employees')->where('is_deleted', 0)->get() as $row) {
+            $payload = json_decode((string) $row->payload, true) ?: [];
+            $rawFields = $payload['fields'] ?? $payload;
+            $fields = class_exists(SyncController::class)
+                ? SyncController::decodeFields($rawFields)
+                : $rawFields;
+
+            if ((string) ($fields['uid'] ?? '') !== $userId) {
+                continue;
+            }
+
+            $fields['status'] = $employeeStatus;
+            $fields['updatedAt'] = now()->toIso8601String();
+            $payload['fields'] = $fields;
+
+            DB::table('employees')->where('id', $row->id)->update([
+                'status' => $employeeStatus,
+                'updated_at' => now(),
+                'payload' => json_encode($payload),
+            ]);
+        }
     }
 
     /**

@@ -39,6 +39,8 @@ class RegisterRequest extends FormRequest
             'aadhaar_file' => ['required', 'file', 'mimes:jpg,jpeg,png,pdf', 'max:5120'], // 5 MB max
             'pan_file' => ['required', 'file', 'mimes:jpg,jpeg,png,pdf', 'max:5120'], // 5 MB max
             'voter_file' => ['nullable', 'file', 'mimes:jpg,jpeg,png,pdf', 'max:5120'], // 5 MB max
+            'terms_accepted' => ['required', 'accepted'],
+            'terms_version' => ['required', 'string', 'max:50'],
         ];
     }
 
@@ -74,6 +76,9 @@ class RegisterRequest extends FormRequest
             'pan_file.max' => 'PAN file cannot exceed 5 MB.',
             'voter_file.mimes' => 'Voter card file must be a JPG, JPEG, PNG, or PDF.',
             'voter_file.max' => 'Voter card file cannot exceed 5 MB.',
+            'terms_accepted.required' => 'You must accept the latest Terms & Conditions before registering.',
+            'terms_accepted.accepted' => 'You must accept the latest Terms & Conditions before registering.',
+            'terms_version.required' => 'The latest Terms & Conditions version must be accepted before registering.',
         ];
     }
 }

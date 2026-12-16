@@ -50,7 +50,7 @@ class CheckAppMaintenance
         }
 
         // 3. Allow system super administrators to access the API during global maintenance
-        if ($user && in_array(strtoupper((string) $user->role), ['SUPER_ADMIN', 'SUPERUSER'], true)) {
+        if ($user && in_array(strtoupper((string) $user->role), ['ADMIN', 'SUPER_ADMIN', 'DEVELOPER', 'SUPER_USER', 'SUPERUSER'], true)) {
             return $next($request);
         }
 

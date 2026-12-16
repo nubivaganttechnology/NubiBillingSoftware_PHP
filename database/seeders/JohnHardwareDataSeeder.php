@@ -2,9 +2,9 @@
 
 namespace Database\Seeders;
 
+use App\Models\User;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str;
 
 class JohnHardwareDataSeeder extends Seeder
 {
@@ -26,7 +26,7 @@ class JohnHardwareDataSeeder extends Seeder
             DB::table('brands')->updateOrInsert(
                 ['id' => $b['id']],
                 [
-                    'document_path' => 'brands/' . $b['id'],
+                    'document_path' => 'brands/'.$b['id'],
                     'business_id' => $businessId,
                     'status' => 'active',
                     'is_deleted' => 0,
@@ -52,7 +52,7 @@ class JohnHardwareDataSeeder extends Seeder
             DB::table('product_categories')->updateOrInsert(
                 ['id' => $c['id']],
                 [
-                    'document_path' => 'product_categories/' . $c['id'],
+                    'document_path' => 'product_categories/'.$c['id'],
                     'business_id' => $businessId,
                     'status' => 'active',
                     'is_deleted' => 0,
@@ -95,7 +95,7 @@ class JohnHardwareDataSeeder extends Seeder
             DB::table('storage_locations')->updateOrInsert(
                 ['id' => $loc['id']],
                 [
-                    'document_path' => 'storage_locations/' . $loc['id'],
+                    'document_path' => 'storage_locations/'.$loc['id'],
                     'business_id' => $businessId,
                     'outlet_id' => $outletId,
                     'tenant_id' => $tenantId,
@@ -226,7 +226,7 @@ class JohnHardwareDataSeeder extends Seeder
             DB::table('products')->updateOrInsert(
                 ['id' => $p['id']],
                 [
-                    'document_path' => 'products/' . $p['id'],
+                    'document_path' => 'products/'.$p['id'],
                     'business_id' => $businessId,
                     'outlet_id' => $outletId,
                     'tenant_id' => $tenantId,
@@ -263,7 +263,7 @@ class JohnHardwareDataSeeder extends Seeder
             DB::table('product_variants')->updateOrInsert(
                 ['id' => $v['id']],
                 [
-                    'document_path' => 'product_variants/' . $v['id'],
+                    'document_path' => 'product_variants/'.$v['id'],
                     'business_id' => $businessId,
                     'outlet_id' => $outletId,
                     'tenant_id' => $tenantId,
@@ -304,11 +304,11 @@ class JohnHardwareDataSeeder extends Seeder
             );
 
             // Outlet Placement
-            $opId = 'OP_' . substr(md5($p['id'] . $outletId), 0, 16);
+            $opId = 'OP_'.substr(md5($p['id'].$outletId), 0, 16);
             DB::table('outlet_products')->updateOrInsert(
                 ['id' => $opId],
                 [
-                    'document_path' => 'outlet_products/' . $opId,
+                    'document_path' => 'outlet_products/'.$opId,
                     'business_id' => $businessId,
                     'outlet_id' => $outletId,
                     'tenant_id' => $tenantId,
@@ -389,7 +389,7 @@ class JohnHardwareDataSeeder extends Seeder
             DB::table('suppliers')->updateOrInsert(
                 ['id' => $s['id']],
                 [
-                    'document_path' => 'suppliers/' . $s['id'],
+                    'document_path' => 'suppliers/'.$s['id'],
                     'business_id' => $businessId,
                     'status' => 'ACTIVE',
                     'is_deleted' => 0,
@@ -419,7 +419,7 @@ class JohnHardwareDataSeeder extends Seeder
             DB::table('supplier_businesses')->updateOrInsert(
                 ['id' => $sbRelId],
                 [
-                    'document_path' => 'supplier_businesses/' . $sbRelId,
+                    'document_path' => 'supplier_businesses/'.$sbRelId,
                     'business_id' => $businessId,
                     'status' => 'ACTIVE',
                     'is_deleted' => 0,
@@ -563,7 +563,7 @@ class JohnHardwareDataSeeder extends Seeder
         DB::table('customers')->updateOrInsert(
             ['id' => $customerId],
             [
-                'document_path' => 'customers/' . $customerId,
+                'document_path' => 'customers/'.$customerId,
                 'business_id' => $businessId,
                 'outlet_id' => $outletId,
                 'tenant_id' => $tenantId,
@@ -710,32 +710,16 @@ class JohnHardwareDataSeeder extends Seeder
             $empUid = null;
             if (! empty($emp['loginEnabled']) && ! empty($emp['email'])) {
                 $email = strtolower(trim($emp['email']));
-                $staffUser = \App\Models\User::firstOrNew(['email' => $email]);
-                if (! $staffUser->exists) {
-                    $staffUser->id = (string) \Illuminate\Support\Str::uuid();
-                    $staffUser->name = $emp['name'];
-                    $staffUser->email = $email;
-                    $staffUser->phone = $emp['mobile'] ?? '9876543210';
-                    $staffUser->password = \Illuminate\Support\Facades\Hash::make('Password123!');
-                    $staffUser->role = 'STAFF';
-                    $staffUser->status = 'ACTIVE';
-                    $staffUser->email_verified_at = now();
-                    $staffUser->activated_at = now();
-                    $staffUser->business_id = $businessId;
-                    $staffUser->save();
-                } else {
-                    if (empty($staffUser->business_id)) {
-                        $staffUser->business_id = $businessId;
-                        $staffUser->save();
-                    }
+                $existingUid = User::where('email', $email)->value('id');
+                if ($existingUid) {
+                    $empUid = (string) $existingUid;
                 }
-                $empUid = (string) $staffUser->id;
             }
 
             DB::table('employees')->updateOrInsert(
                 ['id' => $emp['id']],
                 [
-                    'document_path' => 'employees/' . $emp['id'],
+                    'document_path' => 'employees/'.$emp['id'],
                     'business_id' => $businessId,
                     'outlet_id' => $outletId,
                     'tenant_id' => $tenantId,
@@ -763,7 +747,7 @@ class JohnHardwareDataSeeder extends Seeder
             );
 
             // Attendance entry for today
-            $attId = 'ATT_' . substr(md5($emp['id'] . $now->toDateString()), 0, 16);
+            $attId = 'ATT_'.substr(md5($emp['id'].$now->toDateString()), 0, 16);
             DB::table('staff_attendance')->updateOrInsert(
                 ['id' => $attId],
                 [

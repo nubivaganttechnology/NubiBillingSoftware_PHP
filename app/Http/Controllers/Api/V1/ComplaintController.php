@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -14,38 +15,135 @@ use Illuminate\Support\Str;
 class ComplaintController extends Controller
 {
     /**
-     * List complaints for current business or user.
+     * Determine whether the authenticated user may view a complaint and its attachment.
+     */
+    private function canAccessComplaint(User $user, object $complaint): bool
+    {
+        if ($user->isAdmin()) {
+            return true;
+        }
+
+        if ((string) ($complaint->user_id ?? '') === (string) $user->id) {
+            return true;
+        }
+
+        // Business owners may view complaints filed for businesses they own/control;
+        // regular staff members may only view complaints they created themselves.
+        $isStaff = strtoupper((string) $user->role) === 'STAFF';
+        $businessId = (string) ($complaint->business_id ?? '');
+
+        return ! $isStaff && $businessId !== '' && $user->canAccessBusiness($businessId);
+    }
+
+    /**
+     * Sanitize an attachment filename to prevent path traversal and header injection.
+     */
+    private function sanitizeFilename(?string $name, string $fallback): string
+    {
+        $base = basename(str_replace('\\', '/', trim((string) $name)));
+        $clean = preg_replace('/[^A-Za-z0-9._-]/', '_', $base) ?: '';
+        $clean = ltrim($clean, '.');
+
+        return $clean !== '' ? Str::limit($clean, 120, '') : $fallback;
+    }
+
+    /**
+     * Strip internal storage path metadata before returning complaint JSON.
+     */
+    private function formatComplaint(object $complaint): object
+    {
+        $complaint->timeline = $complaint->timeline ? json_decode($complaint->timeline, true) : [];
+        $systemLogs = $complaint->system_logs ? json_decode($complaint->system_logs, true) : null;
+        if (is_array($systemLogs)) {
+            unset($systemLogs['_attachment_storage_path'], $systemLogs['_attachment_disk']);
+        }
+        $complaint->system_logs = $systemLogs;
+
+        return $complaint;
+    }
+
+    /**
+     * Validate and detect raster image MIME type from raw bytes.
+     *
+     * @return array{mime: string, ext: string}|null
+     */
+    private function detectAllowedImage(string $rawBytes): ?array
+    {
+        if ($rawBytes === '' || strlen($rawBytes) > 10 * 1024 * 1024) {
+            return null;
+        }
+
+        $info = @getimagesizefromstring($rawBytes);
+        if ($info === false || empty($info['mime'])) {
+            return null;
+        }
+
+        return match (strtolower((string) $info['mime'])) {
+            'image/jpeg', 'image/jpg' => ['mime' => 'image/jpeg', 'ext' => 'jpg'],
+            'image/png' => ['mime' => 'image/png', 'ext' => 'png'],
+            'image/webp' => ['mime' => 'image/webp', 'ext' => 'webp'],
+            default => null,
+        };
+    }
+
+    /**
+     * List complaints scoped strictly to the authenticated user / authorized business.
      */
     public function index(Request $request): JsonResponse
     {
         $user = $request->user();
-        $businessId = $request->query('business_id') ?? $user?->business_id;
-        $userEmail = $request->query('user_email') ?? $user?->email;
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
 
+        $requestedBusinessId = trim((string) ($request->query('business_id') ?? ''));
         $query = DB::table('user_complaints');
 
-        if ($businessId) {
-            $query->where('business_id', $businessId);
-        } elseif ($userEmail) {
-            $query->where('user_email', $userEmail);
+        if ($user->isAdmin()) {
+            $requestedEmail = trim((string) ($request->query('user_email') ?? ''));
+            if ($requestedBusinessId !== '') {
+                $query->where('business_id', $requestedBusinessId);
+            } elseif ($requestedEmail !== '') {
+                $query->where('user_email', $requestedEmail);
+            }
+        } else {
+            if ($requestedBusinessId !== '') {
+                if (! $user->canAccessBusiness($requestedBusinessId)) {
+                    return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+                }
+                $query->where('business_id', $requestedBusinessId);
+                if (strtoupper((string) $user->role) === 'STAFF') {
+                    $query->where('user_id', (string) $user->id);
+                }
+            } else {
+                $isStaff = strtoupper((string) $user->role) === 'STAFF';
+                $accessibleIds = $isStaff ? [] : $user->accessibleBusinessIds();
+                $userId = (string) $user->id;
+                $query->where(function ($sub) use ($userId, $accessibleIds): void {
+                    $sub->where('user_id', $userId);
+                    if (! empty($accessibleIds)) {
+                        $sub->orWhereIn('business_id', $accessibleIds);
+                    }
+                });
+            }
         }
 
         $complaints = $query->orderBy('created_at', 'desc')->limit(100)->get();
-
-        $formatted = $complaints->map(function ($c) {
-            $c->timeline = $c->timeline ? json_decode($c->timeline, true) : [];
-            $c->system_logs = $c->system_logs ? json_decode($c->system_logs, true) : null;
-            return $c;
-        });
+        $formatted = $complaints->map(fn ($c) => $this->formatComplaint($c));
 
         return ApiResponse::success($formatted, 'Complaints retrieved.');
     }
 
     /**
-     * Submit a new complaint.
+     * Submit a new complaint for the authenticated user.
      */
     public function store(Request $request): JsonResponse
     {
+        $user = $request->user();
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
+
         $validated = $request->validate([
             'subject' => 'required|string|max:255',
             'description' => 'required|string',
@@ -55,9 +153,6 @@ class ComplaintController extends Controller
             'business_name' => 'nullable|string|max:255',
             'outlet_id' => 'nullable|string|max:255',
             'outlet_name' => 'nullable|string|max:255',
-            'user_id' => 'nullable|string|max:255',
-            'user_name' => 'nullable|string|max:255',
-            'user_email' => 'nullable|string|max:255',
             'user_phone' => 'nullable|string|max:50',
             'page_name' => 'nullable|string|max:255',
             'device_platform' => 'nullable|string|max:100',
@@ -66,30 +161,44 @@ class ComplaintController extends Controller
             'error_details' => 'nullable|string',
             'system_logs' => 'nullable|array',
             'attachment_name' => 'nullable|string|max:255',
-            'attachment_url' => 'nullable|string|max:1000',
             'attachment_base64' => 'nullable|string',
             'attachment' => 'nullable|file|mimes:jpg,jpeg,png,webp|max:10240',
         ]);
 
-        $user = $request->user();
+        $businessId = trim((string) ($validated['business_id'] ?? ''));
+        if ($businessId !== '') {
+            if (! $user->canAccessBusiness($businessId)) {
+                return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+            }
+        } else {
+            $businessId = $user->defaultBusinessId();
+        }
+
+        $outletId = trim((string) ($validated['outlet_id'] ?? ''));
+        if ($outletId !== '') {
+            $outletRow = DB::table('outlets')
+                ->where('id', $outletId)
+                ->where('is_deleted', 0)
+                ->first();
+            if (! $outletRow || ($businessId && (string) $outletRow->business_id !== (string) $businessId)) {
+                return ApiResponse::error('Outlet does not belong to the authorized business.', 403, null, 'OUTLET_FORBIDDEN');
+            }
+        } else {
+            $outletId = $user->outlet_id ?? null;
+        }
+
         $id = (string) Str::uuid();
         $now = Carbon::now();
 
         // Generate human-friendly complaint code: CMP-10001, etc.
         $count = DB::table('user_complaints')->count();
-        $code = 'CMP-' . str_pad((string)($count + 1001), 5, '0', STR_PAD_LEFT);
-
-        $businessId = $validated['business_id'] ?? $user?->business_id;
-        $outletId = $validated['outlet_id'] ?? $user?->outlet_id;
-        $userEmail = $validated['user_email'] ?? $user?->email;
-        $userName = $validated['user_name'] ?? $user?->name;
-        $userId = $validated['user_id'] ?? ($user ? (string) $user->id : null);
+        $code = 'CMP-'.str_pad((string) ($count + 1001), 5, '0', STR_PAD_LEFT);
 
         $initialTimeline = [
             [
                 'stage' => 'SUBMITTED',
                 'title' => 'Complaint Raised',
-                'description' => 'Your complaint has been submitted and registered with ticket ' . $code,
+                'description' => 'Your complaint has been submitted and registered with ticket '.$code,
                 'timestamp' => $now->toIso8601String(),
                 'is_completed' => true,
             ],
@@ -116,45 +225,44 @@ class ComplaintController extends Controller
             ],
         ];
 
-        $attachmentUrl = $validated['attachment_url'] ?? null;
-        $attachmentName = $validated['attachment_name'] ?? null;
+        $attachmentUrl = null;
+        $attachmentName = isset($validated['attachment_name'])
+            ? $this->sanitizeFilename($validated['attachment_name'], 'screenshot.jpg')
+            : null;
         $attachmentData = null;
+        $storedPath = null;
 
+        $rawBytes = null;
         if ($request->hasFile('attachment')) {
             $file = $request->file('attachment');
-            $attachmentName = $file->getClientOriginalName();
-            try {
-                $path = $file->storePublicly('complaints', 'public');
-                $attachmentUrl = Storage::disk('public')->url($path);
-            } catch (\Throwable $e) {
-                // Storage fallback
-            }
-            $rawBytes = file_get_contents($file->getRealPath());
-            if ($rawBytes) {
-                $mime = $file->getMimeType() ?: 'image/jpeg';
-                $attachmentData = 'data:' . $mime . ';base64,' . base64_encode($rawBytes);
-            }
+            $attachmentName = $this->sanitizeFilename($file->getClientOriginalName(), 'screenshot.jpg');
+            $rawBytes = file_get_contents($file->getRealPath()) ?: null;
         } elseif ($request->filled('attachment_base64')) {
             $base64 = (string) $request->input('attachment_base64');
-            $attachmentData = str_starts_with($base64, 'data:') ? $base64 : ('data:image/jpeg;base64,' . $base64);
             $cleanBase64 = str_contains($base64, ',') ? substr($base64, strpos($base64, ',') + 1) : $base64;
             $decoded = base64_decode($cleanBase64, true);
-            if ($decoded !== false && strlen($decoded) > 0) {
-                $ext = 'jpg';
-                if (str_contains($attachmentData, 'image/png')) {
-                    $ext = 'png';
-                } elseif (str_contains($attachmentData, 'image/webp')) {
-                    $ext = 'webp';
-                }
-                $filename = 'complaints/cmp_' . Str::uuid() . '.' . $ext;
-                try {
-                    Storage::disk('public')->put($filename, $decoded);
-                    $attachmentUrl = Storage::disk('public')->url($filename);
-                } catch (\Throwable $e) {
-                    // Fallback to storing in attachment_data
-                }
-                $attachmentName = $attachmentName ?? ('screenshot.' . $ext);
+            if ($decoded === false || $decoded === '') {
+                return ApiResponse::error('Invalid attachment payload.', 422);
             }
+            $rawBytes = $decoded;
+        }
+
+        if ($rawBytes !== null) {
+            $imageMeta = $this->detectAllowedImage($rawBytes);
+            if ($imageMeta === null) {
+                return ApiResponse::error('Attachment must be a valid PNG, JPG, JPEG, or WEBP image (max 10 MB).', 422);
+            }
+            $storedPath = 'complaints/cmp_'.Str::uuid().'.'.$imageMeta['ext'];
+            Storage::disk('private')->put($storedPath, $rawBytes);
+            $attachmentUrl = route('api.v1.complaints.attachment', ['id' => $id], false);
+            $attachmentName = $attachmentName ?? ('screenshot.'.$imageMeta['ext']);
+            $attachmentData = 'data:'.$imageMeta['mime'].';base64,'.base64_encode($rawBytes);
+        }
+
+        $systemLogs = is_array($validated['system_logs'] ?? null) ? $validated['system_logs'] : [];
+        if ($storedPath !== null) {
+            $systemLogs['_attachment_storage_path'] = $storedPath;
+            $systemLogs['_attachment_disk'] = 'private';
         }
 
         $data = [
@@ -164,10 +272,10 @@ class ComplaintController extends Controller
             'business_name' => $validated['business_name'] ?? null,
             'outlet_id' => $outletId,
             'outlet_name' => $validated['outlet_name'] ?? null,
-            'user_id' => $userId,
-            'user_name' => $userName,
-            'user_email' => $userEmail,
-            'user_phone' => $validated['user_phone'] ?? null,
+            'user_id' => (string) $user->id,
+            'user_name' => $user->name,
+            'user_email' => $user->email,
+            'user_phone' => $validated['user_phone'] ?? $user->phone,
             'subject' => $validated['subject'],
             'category' => $validated['category'] ?? 'GENERAL',
             'priority' => $validated['priority'] ?? 'MEDIUM',
@@ -177,7 +285,7 @@ class ComplaintController extends Controller
             'app_version' => $validated['app_version'] ?? null,
             'error_summary' => $validated['error_summary'] ?? null,
             'error_details' => $validated['error_details'] ?? null,
-            'system_logs' => isset($validated['system_logs']) ? json_encode($validated['system_logs']) : null,
+            'system_logs' => ! empty($systemLogs) ? json_encode($systemLogs) : null,
             'attachment_url' => $attachmentUrl,
             'attachment_name' => $attachmentName,
             'attachment_data' => $attachmentData,
@@ -193,60 +301,110 @@ class ComplaintController extends Controller
         DB::table('user_complaints')->insert($data);
 
         $data['timeline'] = $initialTimeline;
+        unset($systemLogs['_attachment_storage_path'], $systemLogs['_attachment_disk']);
+        $data['system_logs'] = ! empty($systemLogs) ? $systemLogs : null;
 
         return ApiResponse::success($data, 'Complaint registered successfully.');
     }
 
     /**
-     * Show complaint by ID or complaint code.
+     * Show complaint by ID or complaint code (authorized owner/staff/admin only).
      */
-    public function show(string $id): JsonResponse
+    public function show(Request $request, string $id): JsonResponse
     {
+        $user = $request->user();
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
+
         $complaint = DB::table('user_complaints')
-            ->where('id', $id)
-            ->orWhere('complaint_code', $id)
+            ->where(function ($q) use ($id): void {
+                $q->where('id', $id)->orWhere('complaint_code', $id);
+            })
             ->first();
 
         if (! $complaint) {
             return ApiResponse::error('Complaint not found.', 404);
         }
 
-        $complaint->timeline = $complaint->timeline ? json_decode($complaint->timeline, true) : [];
-        $complaint->system_logs = $complaint->system_logs ? json_decode($complaint->system_logs, true) : null;
+        if (! $this->canAccessComplaint($user, $complaint)) {
+            return ApiResponse::error('Unauthorized access to this complaint.', 403, null, 'FORBIDDEN');
+        }
 
-        return ApiResponse::success($complaint, 'Complaint details retrieved.');
+        return ApiResponse::success($this->formatComplaint($complaint), 'Complaint details retrieved.');
     }
 
     /**
-     * Download or stream complaint attachment.
+     * Stream authorized complaint attachment (no arbitrary redirects).
      */
-    public function attachment(string $id)
+    public function attachment(Request $request, string $id)
     {
+        $user = $request->user();
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
+
         $complaint = DB::table('user_complaints')
-            ->where('id', $id)
-            ->orWhere('complaint_code', $id)
+            ->where(function ($q) use ($id): void {
+                $q->where('id', $id)->orWhere('complaint_code', $id);
+            })
             ->first();
 
-        if (! $complaint || (empty($complaint->attachment_url) && empty($complaint->attachment_data))) {
+        if (! $complaint) {
             return ApiResponse::error('Attachment not found.', 404);
         }
 
-        if (! empty($complaint->attachment_data)) {
-            $data = $complaint->attachment_data;
-            $mime = 'image/jpeg';
-            if (preg_match('/^data:(image\/[a-zA-Z0-9\+\-]+);base64,/', $data, $matches)) {
-                $mime = $matches[1];
-                $data = substr($data, strlen($matches[0]));
-            }
-            $binary = base64_decode($data);
-            return response($binary, 200, [
-                'Content-Type' => $mime,
-                'Content-Disposition' => 'inline; filename="' . ($complaint->attachment_name ?: 'complaint_attachment.jpg') . '"',
-            ]);
+        if (! $this->canAccessComplaint($user, $complaint)) {
+            return ApiResponse::error('Unauthorized access to this complaint attachment.', 403, null, 'FORBIDDEN');
         }
 
-        if (! empty($complaint->attachment_url)) {
-            return redirect($complaint->attachment_url);
+        $safeFilename = $this->sanitizeFilename($complaint->attachment_name ?? null, 'complaint_attachment.jpg');
+        $systemLogs = $complaint->system_logs ? json_decode($complaint->system_logs, true) : [];
+        $storedPath = is_array($systemLogs) ? (string) ($systemLogs['_attachment_storage_path'] ?? '') : '';
+        $storedDisk = is_array($systemLogs) ? (string) ($systemLogs['_attachment_disk'] ?? 'private') : 'private';
+
+        if ($storedPath !== '' && preg_match('/^complaints\/[A-Za-z0-9._-]+$/', $storedPath)) {
+            $disk = in_array($storedDisk, ['private', 'public'], true) ? $storedDisk : 'private';
+            if (Storage::disk($disk)->exists($storedPath)) {
+                return Storage::disk($disk)->response($storedPath, $safeFilename, [
+                    'Cache-Control' => 'private, no-store, max-age=0',
+                    'X-Content-Type-Options' => 'nosniff',
+                    'Content-Disposition' => 'inline; filename="'.$safeFilename.'"',
+                ]);
+            }
+        }
+
+        if (! empty($complaint->attachment_data)) {
+            $data = (string) $complaint->attachment_data;
+            $mime = 'image/jpeg';
+            if (preg_match('/^data:(image\/(?:jpeg|jpg|png|webp));base64,/', $data, $matches)) {
+                $mime = $matches[1] === 'image/jpg' ? 'image/jpeg' : $matches[1];
+                $data = substr($data, strlen($matches[0]));
+            }
+            $binary = base64_decode($data, true);
+            if ($binary !== false && $binary !== '') {
+                return response($binary, 200, [
+                    'Content-Type' => $mime,
+                    'Cache-Control' => 'private, no-store, max-age=0',
+                    'X-Content-Type-Options' => 'nosniff',
+                    'Content-Disposition' => 'inline; filename="'.$safeFilename.'"',
+                ]);
+            }
+        }
+
+        // Legacy relative local path support only (strictly reject external URLs / redirects).
+        $rawUrl = trim((string) ($complaint->attachment_url ?? ''));
+        if ($rawUrl !== '' && preg_match('/^\/?(?:storage\/)?(complaints\/[A-Za-z0-9._-]+)$/', $rawUrl, $pathMatch)) {
+            $legacyPath = $pathMatch[1];
+            foreach (['private', 'public'] as $disk) {
+                if (Storage::disk($disk)->exists($legacyPath)) {
+                    return Storage::disk($disk)->response($legacyPath, $safeFilename, [
+                        'Cache-Control' => 'private, no-store, max-age=0',
+                        'X-Content-Type-Options' => 'nosniff',
+                        'Content-Disposition' => 'inline; filename="'.$safeFilename.'"',
+                    ]);
+                }
+            }
         }
 
         return ApiResponse::error('Attachment not found.', 404);

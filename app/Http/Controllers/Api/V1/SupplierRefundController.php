@@ -101,7 +101,7 @@ class SupplierRefundController extends Controller
                     $existing->request_id !== $requestId || (int) $existing->amount_paise !== $validated['amount'] ||
                     $existing->supplier_business_id !== $supplierBusinessId ||
                     $existing->payment_mode !== $validated['paymentMode'] ||
-                    Carbon::parse($existing->refund_date)->ne($refundDate) ||
+                    Carbon::parse($existing->refund_date, 'UTC')->ne($refundDate) ||
                     $existing->reason !== trim($validated['reason']) ||
                     $existing->reference_no !== (trim((string) ($validated['referenceNo'] ?? '')) ?: null) ||
                     $existing->notes !== (trim((string) ($validated['notes'] ?? '')) ?: null)) {

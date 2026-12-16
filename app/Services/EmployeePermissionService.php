@@ -2,8 +2,10 @@
 
 namespace App\Services;
 
+use App\Http\Controllers\Api\V1\SyncController;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 class EmployeePermissionService
 {
@@ -215,34 +217,66 @@ class EmployeePermissionService
 
     public function defaultOutletFor(User $user, ?string $businessId = null): ?string
     {
+        $outlets = $this->assignedOutletIds($user, $businessId);
+
+        return $outlets[0] ?? null;
+    }
+
+    /**
+     * @return list<string>
+     */
+    public function assignedOutletIds(User $user, ?string $businessId = null): array
+    {
         $employee = $this->employeeFor($user);
         if ($employee === null) {
-            return null;
+            return [];
+        }
+
+        $empBusinessIds = $this->canonicalBusinessIds(
+            $this->stringList($employee['fields']['businessIds'] ?? $employee['fields']['businessId'] ?? [])
+        );
+        if ($businessId !== null) {
+            $canonicalBiz = $this->canonicalBusinessIds([$businessId])[0] ?? $businessId;
+            if (! in_array($canonicalBiz, $empBusinessIds, true)) {
+                return [];
+            }
+            $businessId = $canonicalBiz;
         }
 
         $outletIds = $this->canonicalOutletIds(
             $this->stringList($employee['fields']['outletIds'] ?? $employee['fields']['outletId'] ?? [])
         );
+        if ($outletIds === []) {
+            return [];
+        }
 
-        if ($businessId !== null) {
-            $businessId = $this->canonicalBusinessIds([$businessId])[0] ?? $businessId;
+        if (Schema::hasTable('outlets')) {
             $matchingOutlets = [];
-            foreach (DB::table('outlets')->where('is_deleted', 0)->get() as $row) {
-                $payload = json_decode((string) $row->payload, true) ?: [];
+            foreach (DB::table('outlets')->get() as $row) {
+                $payload = json_decode((string) ($row->payload ?? ''), true) ?: [];
                 $fields = $payload['fields'] ?? $payload;
+                $isDeleted = (isset($row->is_deleted) && (int) $row->is_deleted === 1)
+                    || (($fields['isDeleted'] ?? false) === true);
+                $status = strtoupper((string) ($row->status ?? $fields['status'] ?? 'ACTIVE'));
+                if ($isDeleted || $status === 'INACTIVE' || $status === 'DELETED') {
+                    continue;
+                }
                 $oBus = (string) ($fields['businessId'] ?? $row->business_id ?? '');
                 $oBus = $this->canonicalBusinessIds([$oBus])[0] ?? $oBus;
                 $oKey = (string) ($fields['outletId'] ?? $row->outlet_id ?? $row->id);
-                if ($oBus === $businessId && in_array($oKey, $outletIds, true)) {
+                if ($businessId !== null) {
+                    if ($oBus === $businessId && in_array($oKey, $outletIds, true)) {
+                        $matchingOutlets[] = $oKey;
+                    }
+                } elseif ($oBus !== '' && in_array($oBus, $empBusinessIds, true) && in_array($oKey, $outletIds, true)) {
                     $matchingOutlets[] = $oKey;
                 }
             }
-            if (! empty($matchingOutlets)) {
-                return $matchingOutlets[0];
-            }
+
+            return array_values(array_unique($matchingOutlets));
         }
 
-        return $outletIds[0] ?? null;
+        return array_values(array_unique($outletIds));
     }
 
     public function isWithinAssignedScope(User $user, ?string $businessId, ?string $outletId, bool $resourceScoped = false): bool
@@ -374,8 +408,8 @@ class EmployeePermissionService
         foreach (DB::table('employees')->where('is_deleted', 0)->get() as $row) {
             $payload = json_decode((string) $row->payload, true) ?: [];
             $fields = $payload['fields'] ?? $payload;
-            if (is_array($fields) && class_exists(\App\Http\Controllers\Api\V1\SyncController::class)) {
-                $fields = \App\Http\Controllers\Api\V1\SyncController::decodeFields($fields);
+            if (is_array($fields) && class_exists(SyncController::class)) {
+                $fields = SyncController::decodeFields($fields);
             }
             $empUid = $fields['uid'] ?? '';
             if (is_array($empUid)) {

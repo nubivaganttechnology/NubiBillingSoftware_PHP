@@ -8,12 +8,15 @@ use App\Http\Resources\ReturnResource;
 use App\Http\Responses\ApiResponse;
 use App\Jobs\SendFcmNotificationJob;
 use App\Models\ReturnModel;
+use App\Services\EmployeePermissionService;
 use App\Services\ReturnService;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
 
 class ReturnController extends Controller
 {
@@ -37,7 +40,7 @@ class ReturnController extends Controller
         $validated['business_id'] = $businessId;
         $outletId = $request->input('outlet_id') ?? $request->input('outletId') ?? $request->header('X-Outlet-Id');
         if (strtoupper((string) $user->role) === 'STAFF' && empty($outletId)) {
-            $outletId = app(\App\Services\EmployeePermissionService::class)->defaultOutletFor($user, $businessId);
+            $outletId = app(EmployeePermissionService::class)->defaultOutletFor($user, $businessId);
         }
         $validated['outlet_id'] = $outletId;
 
@@ -71,7 +74,7 @@ class ReturnController extends Controller
                 (string) $return->business_id
             );
         } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::warning('Failed to dispatch return notification: '.$e->getMessage());
+            Log::warning('Failed to dispatch return notification: '.$e->getMessage());
         }
 
         return ApiResponse::success(
@@ -292,14 +295,16 @@ class ReturnController extends Controller
             if (! $resolved && ! empty($version) && is_array($busFields[$historyKey] ?? null)) {
                 $resolved = $busFields[$historyKey][$version]['path'] ?? null;
             }
-            if ($resolved && \Illuminate\Support\Facades\Storage::disk('public')->exists($resolved)) {
-                $raw = \Illuminate\Support\Facades\Storage::disk('public')->get($resolved);
+            if ($resolved && Storage::disk('public')->exists($resolved)) {
+                $raw = Storage::disk('public')->get($resolved);
                 if ($raw !== '') {
                     $imgInfo = @getimagesizefromstring($raw);
                     $mime = is_array($imgInfo) && ! empty($imgInfo['mime']) ? $imgInfo['mime'] : 'image/png';
+
                     return 'data:'.$mime.';base64,'.base64_encode($raw);
                 }
             }
+
             return null;
         };
 
@@ -336,12 +341,12 @@ class ReturnController extends Controller
                         $pName = $vf['productName'] ?? $vf['name'] ?? null;
                         $vName = $vf['variantName'] ?? $vf['displayName'] ?? null;
                         if ($pName) {
-                            $name = $pName . ($vName && $vName !== $pName ? " - {$vName}" : '');
+                            $name = $pName.($vName && $vName !== $pName ? " - {$vName}" : '');
                         }
                     }
                 }
                 // 2. Try product
-                if (($name === '' || strcasecmp($name, 'Item') === 0) && !empty($item->product_id) && !str_starts_with($item->product_id, 'VAR-')) {
+                if (($name === '' || strcasecmp($name, 'Item') === 0) && ! empty($item->product_id) && ! str_starts_with($item->product_id, 'VAR-')) {
                     $prod = DB::table('products')->where('id', $item->product_id)->first();
                     if ($prod) {
                         $pp = json_decode((string) $prod->payload, true) ?: [];
@@ -412,7 +417,7 @@ class ReturnController extends Controller
         if ($invoice) {
             $actualInvoiceId = $invoice->id;
             $businessId = $invoice->business_id ?? null;
-            if ($businessId && ! $user->canAccessBusiness($businessId) && ! $user->isAdmin()) {
+            if (! $businessId || (! $user->canAccessBusiness((string) $businessId) && ! $user->isAdmin())) {
                 return ApiResponse::error('Unauthorized access to invoice.', 403, null, 'FORBIDDEN');
             }
 
@@ -450,7 +455,7 @@ class ReturnController extends Controller
                                 $pName = $vf['productName'] ?? $vf['name'] ?? null;
                                 $vName = $vf['variantName'] ?? $vf['displayName'] ?? null;
                                 if ($pName) {
-                                    $rawProdName = $pName . ($vName && $vName !== $pName ? " • {$vName}" : '');
+                                    $rawProdName = $pName.($vName && $vName !== $pName ? " • {$vName}" : '');
                                 }
                             }
                         }
@@ -489,7 +494,7 @@ class ReturnController extends Controller
                                 $pName = $vf['productName'] ?? $vf['name'] ?? null;
                                 $vName = $vf['variantName'] ?? $vf['displayName'] ?? null;
                                 if ($pName) {
-                                    $rawProdName = $pName . ($vName && $vName !== $pName ? " • {$vName}" : '');
+                                    $rawProdName = $pName.($vName && $vName !== $pName ? " • {$vName}" : '');
                                 }
                             }
                         }
@@ -533,7 +538,7 @@ class ReturnController extends Controller
 
         if ($purchaseBill) {
             $businessId = $purchaseBill->business_id ?? null;
-            if ($businessId && ! $user->canAccessBusiness($businessId) && ! $user->isAdmin()) {
+            if (! $businessId || (! $user->canAccessBusiness((string) $businessId) && ! $user->isAdmin())) {
                 return ApiResponse::error('Unauthorized access to purchase bill.', 403, null, 'FORBIDDEN');
             }
 
@@ -568,7 +573,7 @@ class ReturnController extends Controller
                                 $pName = $vf['productName'] ?? $vf['name'] ?? null;
                                 $vName = $vf['variantName'] ?? $vf['displayName'] ?? null;
                                 if ($pName) {
-                                    $rawProdName = $pName . ($vName && $vName !== $pName ? " • {$vName}" : '');
+                                    $rawProdName = $pName.($vName && $vName !== $pName ? " • {$vName}" : '');
                                 }
                             }
                         }

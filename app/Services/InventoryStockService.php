@@ -295,6 +295,87 @@ class InventoryStockService
     }
 
     /**
+     * Resolve normalized locationType/locationId for a stock_balances row.
+     *
+     * @return array{locationType:string,locationId:string}
+     */
+    public function resolveStockRowLocation(object $row, ?array $fields = null): array
+    {
+        if ($fields === null) {
+            $payload = json_decode($row->payload ?? '{}', true) ?: [];
+            $fields = is_array($payload['fields'] ?? null) ? $payload['fields'] : $payload;
+        }
+
+        $locType = strtoupper(trim((string) (
+            (property_exists($row, 'location_type') ? $row->location_type : null)
+            ?? $fields['locationType']
+            ?? $fields['storageType']
+            ?? ''
+        )));
+        $locId = trim((string) (
+            (property_exists($row, 'location_id') ? $row->location_id : null)
+            ?? $fields['locationId']
+            ?? $fields['storageLocationId']
+            ?? $row->outlet_id
+            ?? $fields['outletId']
+            ?? ''
+        ));
+
+        if ($locType === '') {
+            $locType = 'OUTLET';
+        }
+
+        return [
+            'locationType' => $locType,
+            'locationId' => $locId,
+        ];
+    }
+
+    /**
+     * Check if a stock_balances row belongs to the requested location scope.
+     *
+     * @param  array<int,string>|null  $includedOutletGodownIds
+     */
+    public function rowMatchesLocation(
+        object $row,
+        ?string $locationType = null,
+        ?string $locationId = null,
+        ?array $fields = null,
+        ?array $includedOutletGodownIds = null
+    ): bool {
+        $resolved = $this->resolveStockRowLocation($row, $fields);
+        $targetType = $locationType !== null && $locationType !== '' ? strtoupper(trim($locationType)) : 'OUTLET';
+
+        if ($targetType === 'GODOWN') {
+            if ($resolved['locationType'] !== 'GODOWN') {
+                return false;
+            }
+            if ($locationId !== null && $locationId !== '') {
+                return $resolved['locationId'] === $locationId;
+            }
+
+            return true;
+        }
+
+        // Default OUTLET scope excludes GODOWN stock rows unless explicit outlet-owned godown IDs are provided.
+        if ($resolved['locationType'] === 'GODOWN') {
+            if (! empty($includedOutletGodownIds) && in_array($resolved['locationId'], $includedOutletGodownIds, true)) {
+                return true;
+            }
+
+            return false;
+        }
+
+        if ($locationId !== null && $locationId !== '' && $locationId !== 'ALL') {
+            $rowOutlet = (string) ($row->outlet_id ?? ($fields['outletId'] ?? $resolved['locationId']));
+
+            return $rowOutlet === $locationId || $resolved['locationId'] === $locationId;
+        }
+
+        return true;
+    }
+
+    /**
      * Resolve stock rows & target canonical variant ID for either SEPARATE_VARIANT or UNIFIED_PARENT.
      *
      * @return array{
@@ -312,8 +393,17 @@ class InventoryStockService
         string $outletId,
         string $productId,
         ?string $variantId,
-        ?string $behaviour = null
+        ?string $behaviour = null,
+        ?string $locationType = null,
+        ?string $locationId = null
     ): array {
+        $effectiveLocationType = $locationType !== null && $locationType !== ''
+            ? strtoupper(trim($locationType))
+            : 'OUTLET';
+        $effectiveLocationId = $locationId !== null && $locationId !== ''
+            ? trim($locationId)
+            : $outletId;
+
         $parsedVar = $this->parseSyntheticVariantId($variantId);
         $cleanVariantId = $parsedVar['cleanVariantId'];
 
@@ -341,6 +431,8 @@ class InventoryStockService
             ? $this->normalizeBehaviour($behaviour)
             : ($meta['behaviour'] ?? ($parsedVar['isUnifiedPrefix'] ? self::BEHAVIOUR_UNIFIED_PARENT : self::BEHAVIOUR_SEPARATE_VARIANT));
 
+        $filterByOutlet = $effectiveLocationType !== 'GODOWN' && $outletId !== '' && $outletId !== 'ALL';
+
         $allRows = [];
         if ($this->isUnifiedBehaviour($effectiveBehaviour) && $resolvedProductId !== '') {
             $canonicalVariantId = $this->canonicalUnifiedVariantId($resolvedProductId);
@@ -362,7 +454,7 @@ class InventoryStockService
 
             $allRows = DB::table('stock_balances')
                 ->where('business_id', $businessId)
-                ->when($outletId !== '' && $outletId !== 'ALL', fn ($q) => $q->where('outlet_id', $outletId))
+                ->when($filterByOutlet, fn ($q) => $q->where('outlet_id', $outletId))
                 ->where('is_deleted', 0)
                 ->where(function ($q) use ($resolvedProductId, $variantIds) {
                     $q->where('product_id', $resolvedProductId)
@@ -378,7 +470,7 @@ class InventoryStockService
             if ($targetVariantId !== '') {
                 $allRows = DB::table('stock_balances')
                     ->where('business_id', $businessId)
-                    ->when($outletId !== '' && $outletId !== 'ALL', fn ($q) => $q->where('outlet_id', $outletId))
+                    ->when($filterByOutlet, fn ($q) => $q->where('outlet_id', $outletId))
                     ->where('is_deleted', 0)
                     ->where(function ($q) use ($targetVariantId, $explicitVariant, $resolvedProductId) {
                         $q->where('id', 'LIKE', "%_{$targetVariantId}")
@@ -393,6 +485,11 @@ class InventoryStockService
                     ->all();
             }
         }
+
+        $allRows = array_values(array_filter(
+            $allRows,
+            fn ($row) => $this->rowMatchesLocation($row, $effectiveLocationType, $effectiveLocationId)
+        ));
 
         $canonicalRow = null;
         $totalMilli = 0;
@@ -426,7 +523,13 @@ class InventoryStockService
         if ($scopeKey === '' && $canonicalVariantId !== '') {
             $firstPayload = $canonicalRow ? (json_decode($canonicalRow->payload ?? '{}', true) ?: []) : [];
             $tenantScope = (string) ($firstPayload['fields']['tenantId'] ?? $businessId);
-            $scopeKey = "{$tenantScope}_{$outletId}_{$canonicalVariantId}";
+            $scopeKey = $this->buildStockBalanceId(
+                $tenantScope,
+                $businessId,
+                $effectiveLocationType,
+                (string) $effectiveLocationId,
+                $canonicalVariantId
+            );
         }
 
         return [
@@ -438,6 +541,33 @@ class InventoryStockService
             'weightedAvgCostPaise' => $weightedAvgCost,
             'scopeKey' => $scopeKey,
         ];
+    }
+
+    /**
+     * Build a deterministic stock_balances.id guaranteed to fit within VARCHAR(100).
+     */
+    public function buildStockBalanceId(
+        string $tenantOrUserId,
+        string $businessId,
+        string $locationType,
+        string $locationId,
+        string $variantId
+    ): string {
+        $locType = strtoupper(trim($locationType)) === 'GODOWN' ? 'GODOWN' : 'OUTLET';
+        if ($locType === 'GODOWN') {
+            $hash = strtoupper(substr(hash('sha256', "{$businessId}|GODOWN|{$locationId}|{$variantId}"), 0, 24));
+
+            return "SB_GDN_{$hash}";
+        }
+
+        $candidate = "{$tenantOrUserId}_{$locationId}_{$variantId}";
+        if (strlen($candidate) <= 95) {
+            return $candidate;
+        }
+
+        $hash = strtoupper(substr(hash('sha256', "{$businessId}|OUTLET|{$locationId}|{$variantId}"), 0, 24));
+
+        return "SB_OUT_{$hash}";
     }
 
     /**
@@ -636,29 +766,75 @@ class InventoryStockService
     }
 
     /**
-     * Build a normalized stock snapshot per outlet/business, consolidating UNIFIED_PARENT & CFT products.
+     * Build a normalized stock snapshot per outlet/godown/business, consolidating UNIFIED_PARENT & CFT products.
      */
-    public function getConsolidatedStockSnapshot(string $businessId, ?string $outletId = null, ?string $variantFilter = null): array
-    {
+    public function getConsolidatedStockSnapshot(
+        string $businessId,
+        ?string $outletId = null,
+        ?string $variantFilter = null,
+        ?string $locationType = null,
+        ?string $locationId = null,
+        bool $includeOutletGodowns = false
+    ): array {
         $catMeta = $this->loadBusinessCatalogueMeta($businessId);
         $products = $catMeta['products'];
         $variantToProduct = $catMeta['variantToProduct'];
 
+        $targetLocationType = $locationType !== null && $locationType !== ''
+            ? strtoupper(trim($locationType))
+            : 'OUTLET';
+        $targetLocationId = $locationId !== null && $locationId !== ''
+            ? trim($locationId)
+            : $outletId;
+
+        $outletGodownNamesById = [];
+        $includedOutletGodownIds = null;
+        if ($includeOutletGodowns && $targetLocationType !== 'GODOWN' && $targetLocationId && $targetLocationId !== 'ALL' && Schema::hasTable('storage_locations')) {
+            $locRows = DB::table('storage_locations')
+                ->where('business_id', $businessId)
+                ->where('is_deleted', 0)
+                ->get();
+            foreach ($locRows as $lRow) {
+                if (strtoupper((string) ($lRow->status ?? 'ACTIVE')) === 'INACTIVE') {
+                    continue;
+                }
+                $lp = json_decode((string) ($lRow->payload ?? '{}'), true) ?: [];
+                $lf = is_array($lp['fields'] ?? null) ? $lp['fields'] : $lp;
+                $lType = strtoupper(trim((string) ($lf['type'] ?? '')));
+                if ($lType !== 'GODOWN') {
+                    continue;
+                }
+                $lOutlet = trim((string) ($lRow->outlet_id ?? $lf['outletId'] ?? ''));
+                $lScope = strtoupper(trim((string) ($lf['godownScope'] ?? ($lOutlet !== '' ? 'OUTLET' : 'CENTRAL'))));
+                if ($lScope === 'OUTLET' && $lOutlet === $targetLocationId) {
+                    $gId = (string) $lRow->id;
+                    $outletGodownNamesById[$gId] = (string) ($lf['name'] ?? $lf['godownName'] ?? 'Godown');
+                }
+            }
+            $includedOutletGodownIds = array_keys($outletGodownNamesById);
+        }
+
         $query = DB::table('stock_balances')
             ->where('business_id', $businessId)
             ->where('is_deleted', 0);
-        if ($outletId && $outletId !== 'ALL') {
+        if ($targetLocationType !== 'GODOWN' && $outletId && $outletId !== 'ALL' && empty($includedOutletGodownIds)) {
             $query->where('outlet_id', $outletId);
         }
         $rows = $query->get();
 
-        // Group unified product rows by (outletId, productId) so consolidated items appear once per outlet without over-counting
+        // Group unified product rows by (locationKey, productId) so consolidated items appear once per location without over-counting
         $unifiedBuckets = [];
         $separateEntries = [];
 
         foreach ($rows as $row) {
             $payload = json_decode($row->payload ?? '{}', true) ?: [];
             $fields = is_array($payload['fields'] ?? null) ? ($payload['fields'] ?: []) : $payload;
+
+            if (! $this->rowMatchesLocation($row, $targetLocationType, $targetLocationId, $fields, $includedOutletGodownIds)) {
+                continue;
+            }
+
+            $locMeta = $this->resolveStockRowLocation($row, $fields);
 
             $rawVarId = (string) ($fields['variantId'] ?? $row->variant_id ?? $fields['productId'] ?? $row->product_id ?? '');
             $rawProdId = (string) ($fields['productId'] ?? $row->product_id ?? '');
@@ -697,16 +873,19 @@ class InventoryStockService
             $needsRec = (bool) ($fields['needsReconciliation'] ?? false);
             $recReason = $fields['reconciliationReason'] ?? null;
 
-            $rowOutletId = (string) $row->outlet_id;
+            $rowOutletId = (string) ($row->outlet_id ?? '');
+            $rowLocationKey = $locMeta['locationType'].':'.$locMeta['locationId'];
             $isUnified = $this->isUnifiedBehaviour($effectiveBehaviour) && $rawProdId !== '';
 
             if ($isUnified) {
-                $bucketKey = "{$rowOutletId}::{$rawProdId}";
+                $bucketKey = "{$rowLocationKey}::{$rawProdId}";
                 if (! isset($unifiedBuckets[$bucketKey])) {
                     $unifiedBuckets[$bucketKey] = [
                         'id' => (string) $row->id,
                         'businessId' => (string) $row->business_id,
                         'outletId' => $rowOutletId,
+                        'locationType' => $locMeta['locationType'],
+                        'locationId' => $locMeta['locationId'],
                         'variantId' => $this->canonicalUnifiedVariantId($rawProdId),
                         'productId' => $rawProdId,
                         'inventoryBehaviour' => self::BEHAVIOUR_UNIFIED_PARENT,
@@ -751,6 +930,8 @@ class InventoryStockService
                     'id' => (string) $row->id,
                     'businessId' => (string) $row->business_id,
                     'outletId' => $rowOutletId,
+                    'locationType' => $locMeta['locationType'],
+                    'locationId' => $locMeta['locationId'],
                     'variantId' => $rawVarId ?: $rawProdId,
                     'productId' => $rawProdId ?: $rawVarId,
                     'inventoryBehaviour' => self::BEHAVIOUR_SEPARATE_VARIANT,
@@ -769,16 +950,33 @@ class InventoryStockService
         $stockMap = [];
         $parentStockMap = [];
         $parentStockUnitsMap = [];
+        $counterStockMap = [];
+        $counterParentStockMap = [];
+        $locationBreakdownMap = [];
         $valuationMap = [];
         $reconciliationMap = [];
         $balances = [];
 
-        $appendEntry = function (array $entry) use ($variantFilter, &$stockMap, &$parentStockMap, &$parentStockUnitsMap, &$valuationMap, &$reconciliationMap, &$balances) {
+        $appendEntry = function (array $entry) use (
+            $variantFilter,
+            $outletGodownNamesById,
+            &$stockMap,
+            &$parentStockMap,
+            &$parentStockUnitsMap,
+            &$counterStockMap,
+            &$counterParentStockMap,
+            &$locationBreakdownMap,
+            &$valuationMap,
+            &$reconciliationMap,
+            &$balances
+        ) {
             $vId = $entry['variantId'];
             $pId = $entry['productId'];
             $qty = (int) $entry['qtyMilli'];
             $totVal = (int) $entry['totalValue'];
             $avgCost = (int) $entry['avgCostPaise'];
+            $locType = strtoupper((string) ($entry['locationType'] ?? 'OUTLET'));
+            $locId = (string) ($entry['locationId'] ?? $entry['outletId']);
 
             if ($variantFilter) {
                 $aliases = $entry['aliasVariantIds'] ?? [$vId];
@@ -796,6 +994,31 @@ class InventoryStockService
                 $parentStockMap[$pId] = ($parentStockMap[$pId] ?? 0) + $qty;
                 $parentStockUnitsMap[$pId] = round($parentStockMap[$pId] / 1000.0, 3);
             }
+            if ($locType !== 'GODOWN') {
+                $counterStockMap[$vId] = ($counterStockMap[$vId] ?? 0) + $qty;
+                if ($pId !== '') {
+                    $counterParentStockMap[$pId] = ($counterParentStockMap[$pId] ?? 0) + $qty;
+                }
+            }
+            $locName = $locType === 'GODOWN'
+                ? ($outletGodownNamesById[$locId] ?? 'Godown')
+                : 'Outlet Counter';
+            $locKey = "{$locType}:{$locId}";
+            if (! isset($locationBreakdownMap[$vId][$locKey])) {
+                $locationBreakdownMap[$vId][$locKey] = [
+                    'locationType' => $locType,
+                    'locationId' => $locId,
+                    'locationName' => $locName,
+                    'quantityOnHand' => 0,
+                    'quantityOnHandUnits' => 0.0,
+                ];
+            }
+            $locationBreakdownMap[$vId][$locKey]['quantityOnHand'] += $qty;
+            $locationBreakdownMap[$vId][$locKey]['quantityOnHandUnits'] = round(
+                $locationBreakdownMap[$vId][$locKey]['quantityOnHand'] / 1000.0,
+                3
+            );
+
             $valuationMap[$vId] = ($valuationMap[$vId] ?? 0) + $totVal;
             if (! empty($entry['needsReconciliation']) && $pId !== '') {
                 $reconciliationMap[$pId] = $entry['reconciliationReason'] ?: 'REQUIRES_CFT_RECONCILIATION';
@@ -805,6 +1028,9 @@ class InventoryStockService
                 'id' => $entry['id'],
                 'businessId' => $entry['businessId'],
                 'outletId' => $entry['outletId'],
+                'locationType' => $locType,
+                'locationId' => $locId,
+                'locationName' => $locName,
                 'variantId' => $vId,
                 'productId' => $pId,
                 'inventoryBehaviour' => $entry['inventoryBehaviour'],
@@ -839,10 +1065,18 @@ class InventoryStockService
             $appendEntry($entry);
         }
 
+        $normalizedBreakdown = [];
+        foreach ($locationBreakdownMap as $vId => $locEntries) {
+            $normalizedBreakdown[$vId] = array_values($locEntries);
+        }
+
         return [
             'stockMap' => $stockMap,
             'parentStockMap' => $parentStockMap,
             'parentStockUnitsMap' => $parentStockUnitsMap,
+            'counterStockMap' => $counterStockMap,
+            'counterParentStockMap' => $counterParentStockMap,
+            'locationBreakdownMap' => $normalizedBreakdown,
             'valuationMap' => $valuationMap,
             'reconciliationMap' => $reconciliationMap,
             'balances' => $balances,
@@ -1307,7 +1541,13 @@ class InventoryStockService
                         }
                         $updated = true;
                     } elseif ($targetMilli > 0) {
-                        $newBalId = "{$businessId}_{$oId}_{$canonicalVarId}";
+                        $newBalId = $this->buildStockBalanceId(
+                            $businessId,
+                            $businessId,
+                            'OUTLET',
+                            (string) $oId,
+                            (string) $canonicalVarId
+                        );
                         $newFields = [
                             'tenantId' => $businessId,
                             'businessId' => $businessId,
@@ -1392,5 +1632,394 @@ class InventoryStockService
             'flaggedCount' => $flaggedCount,
             'items' => $itemsReport,
         ];
+    }
+
+    /**
+     * Allocate stock from active inventory batches based on configurable costing policy (FIFO or WEIGHTED_AVERAGE).
+     *
+     * @return array{success:bool,allocations:array,totalAllocatedQty:float,effectiveUnitCostPaise:int,totalCogsPaise:int,shortfall:float}
+     */
+    public function allocateStockBatches(
+        string $businessId,
+        ?string $outletId,
+        string $productId,
+        ?string $variantId,
+        float $baseQtyRequested,
+        string $policy = 'FIFO',
+        ?string $locationType = null,
+        ?string $locationId = null,
+        ?string $rackId = null
+    ): array {
+        if ($baseQtyRequested <= 0.00001) {
+            return [
+                'success' => true,
+                'allocations' => [],
+                'totalAllocatedQty' => 0.0,
+                'effectiveUnitCostPaise' => 0,
+                'totalCogsPaise' => 0,
+                'shortfall' => 0.0,
+            ];
+        }
+
+        if (! Schema::hasTable('inventory_batches')) {
+            return [
+                'success' => true,
+                'allocations' => [],
+                'totalAllocatedQty' => $baseQtyRequested,
+                'effectiveUnitCostPaise' => 0,
+                'totalCogsPaise' => 0,
+                'shortfall' => 0.0,
+            ];
+        }
+
+        $targetLocType = $locationType !== null && $locationType !== ''
+            ? strtoupper(trim($locationType))
+            : 'OUTLET';
+        $targetLocId = $locationId !== null && $locationId !== ''
+            ? trim($locationId)
+            : $outletId;
+
+        $query = DB::table('inventory_batches')
+            ->where('business_id', $businessId)
+            ->where('is_deleted', 0)
+            ->whereIn(DB::raw('UPPER(COALESCE(status, ""))'), ['ACTIVE', 'APPROVED', 'AVAILABLE'])
+            ->where('remaining_quantity', '>', 0);
+
+        if ($targetLocType !== 'GODOWN' && $outletId && $outletId !== 'ALL') {
+            $query->where('outlet_id', $outletId);
+        }
+
+        // Match product and variant
+        $query->where(function ($q) use ($productId, $variantId) {
+            $q->where('product_id', $productId);
+            if ($variantId && ! str_starts_with($variantId, 'UNIFIED_')) {
+                $q->where('variant_id', $variantId);
+            }
+        });
+
+        if (strtoupper($policy) === 'FIFO') {
+            $query->orderByRaw('COALESCE(mfg_date, created_at) ASC')->orderBy('id', 'ASC');
+        } else {
+            $query->orderBy('created_at', 'ASC');
+        }
+
+        $batches = $query->lockForUpdate()->get();
+
+        $allocations = [];
+        $remainingNeeded = $baseQtyRequested;
+        $totalAllocated = 0.0;
+        $totalCostPaise = 0;
+
+        foreach ($batches as $batch) {
+            if ($remainingNeeded <= 0.00001) {
+                break;
+            }
+
+            $bp = json_decode($batch->payload ?? '{}', true) ?: [];
+            $bf = is_array($bp['fields'] ?? null) ? $bp['fields'] : $bp;
+            $bStorageType = strtoupper(trim((string) (
+                (property_exists($batch, 'storage_type') ? $batch->storage_type : null)
+                ?? $bf['storageType']
+                ?? $bf['storage_type']
+                ?? 'OUTLET'
+            )));
+            $bStorageLocId = trim((string) (
+                (property_exists($batch, 'storage_location_id') ? $batch->storage_location_id : null)
+                ?? $bf['storageLocationId']
+                ?? $bf['storage_location_id']
+                ?? $batch->outlet_id
+                ?? ''
+            ));
+
+            if ($targetLocType === 'GODOWN') {
+                if ($bStorageType !== 'GODOWN' || ($targetLocId !== null && $targetLocId !== '' && $bStorageLocId !== $targetLocId)) {
+                    continue;
+                }
+            } else {
+                if ($bStorageType === 'GODOWN') {
+                    continue;
+                }
+            }
+
+            if ($rackId !== null && trim($rackId) !== '') {
+                $bRackId = trim((string) (
+                    (property_exists($batch, 'rack_id') ? $batch->rack_id : null)
+                    ?? $bf['rackId']
+                    ?? $bf['rack_id']
+                    ?? ''
+                ));
+                if ($bRackId !== trim($rackId)) {
+                    continue;
+                }
+            }
+
+            $avail = (float) $batch->remaining_quantity;
+            if ($avail <= 0.00001) {
+                continue;
+            }
+
+            $take = min($remainingNeeded, $avail);
+            $unitCost = (int) ($batch->cost_per_base_unit ?? $bf['purchaseRate'] ?? 0);
+            $lineCostPaise = (int) round($take * $unitCost);
+
+            $allocations[] = [
+                'batch_id' => $batch->id,
+                'batch_number' => $batch->batch_number,
+                'allocated_quantity' => $take,
+                'unit_cost_paise' => $unitCost,
+                'line_cost_paise' => $lineCostPaise,
+                'remaining_after' => $avail - $take,
+                'mfg_date' => property_exists($batch, 'mfg_date') ? $batch->mfg_date : ($bf['mfgDate'] ?? $bf['manufacturingDate'] ?? null),
+                'expiry_date' => property_exists($batch, 'expiry_date') ? $batch->expiry_date : ($bf['expiryDate'] ?? null),
+                'mrp' => (int) ($bf['mrp'] ?? 0),
+                'selling_price' => (int) ($bf['sellingPrice'] ?? 0),
+                'supplier_lot_no' => $bf['supplierLotNo'] ?? null,
+            ];
+
+            $totalAllocated += $take;
+            $totalCostPaise += $lineCostPaise;
+            $remainingNeeded -= $take;
+        }
+
+        $effectiveCostPaise = $totalAllocated > 0 ? (int) round($totalCostPaise / $totalAllocated) : 0;
+        $shortfall = max(0.0, $remainingNeeded);
+
+        return [
+            'success' => $shortfall <= 0.00001,
+            'allocations' => $allocations,
+            'totalAllocatedQty' => $totalAllocated,
+            'effectiveUnitCostPaise' => $effectiveCostPaise,
+            'totalCogsPaise' => $totalCostPaise,
+            'shortfall' => $shortfall,
+        ];
+    }
+
+    /**
+     * Deduct batch quantities after successful stock allocation.
+     */
+    public function deductBatches(array $allocations): void
+    {
+        if (empty($allocations) || ! Schema::hasTable('inventory_batches')) {
+            return;
+        }
+
+        $nowIso = now()->toIso8601String();
+        $dbNow = now();
+
+        foreach ($allocations as $alloc) {
+            $batchId = $alloc['batch_id'] ?? null;
+            $deductQty = (float) ($alloc['allocated_quantity'] ?? 0);
+
+            if ($batchId && $deductQty > 0) {
+                $batch = DB::table('inventory_batches')->where('id', $batchId)->first();
+                if (! $batch) {
+                    continue;
+                }
+                $newRem = max(0.0, (float) $batch->remaining_quantity - $deductQty);
+                $newRemMilli = $this->unitService->toMilliUnits($newRem);
+                $status = $newRem <= 0.00001 ? 'DEPLETED' : 'ACTIVE';
+
+                $bp = json_decode($batch->payload ?? '{}', true) ?: [];
+                $bf = is_array($bp['fields'] ?? null) ? $bp['fields'] : [];
+                $bf['availableQuantity'] = $newRem;
+                $bf['availableQty'] = $newRemMilli;
+                $bf['status'] = $status;
+                $bf['updatedAt'] = $nowIso;
+                $bp['fields'] = $bf;
+
+                DB::table('inventory_batches')
+                    ->where('id', $batchId)
+                    ->update([
+                        'remaining_quantity' => $newRem,
+                        'status' => $status,
+                        'updated_at' => $dbNow,
+                        'payload' => json_encode($bp),
+                    ]);
+            }
+        }
+    }
+
+    /**
+     * Restore batch stock during returns or cancellations.
+     */
+    public function restoreBatchStock(string $batchId, float $qtyToRestore): void
+    {
+        if ($qtyToRestore <= 0.00001 || ! Schema::hasTable('inventory_batches')) {
+            return;
+        }
+
+        $batch = DB::table('inventory_batches')->where('id', $batchId)->first();
+        if ($batch) {
+            $initial = (float) $batch->initial_quantity;
+            $newRemaining = $initial > 0
+                ? min($initial, (float) $batch->remaining_quantity + $qtyToRestore)
+                : ((float) $batch->remaining_quantity + $qtyToRestore);
+            $newRemMilli = $this->unitService->toMilliUnits($newRemaining);
+            $status = $newRemaining > 0.00001 ? 'ACTIVE' : 'DEPLETED';
+
+            $bp = json_decode($batch->payload ?? '{}', true) ?: [];
+            $bf = is_array($bp['fields'] ?? null) ? $bp['fields'] : [];
+            $bf['availableQuantity'] = $newRemaining;
+            $bf['availableQty'] = $newRemMilli;
+            $bf['status'] = $status;
+            $bf['updatedAt'] = now()->toIso8601String();
+            $bp['fields'] = $bf;
+
+            DB::table('inventory_batches')
+                ->where('id', $batchId)
+                ->update([
+                    'remaining_quantity' => $newRemaining,
+                    'status' => $status,
+                    'updated_at' => now(),
+                    'payload' => json_encode($bp),
+                ]);
+        }
+    }
+
+    /**
+     * Consume service recipe / BOM for Salon or Hotel operations (Rule 7 & 8).
+     *
+     * @return array{success:bool,recipe_id:string,service_count:float,consumed_items:array}
+     */
+    public function consumeServiceRecipe(
+        string $businessId,
+        string $outletId,
+        string $recipeId,
+        float $serviceCount = 1.0,
+        ?string $referenceId = null,
+        ?string $userId = null
+    ): array {
+        if (!Schema::hasTable('service_recipes') || !Schema::hasTable('service_recipe_items')) {
+            return ['success' => false, 'error' => 'Recipe tables not found'];
+        }
+
+        $recipe = DB::table('service_recipes')
+            ->where('id', $recipeId)
+            ->where('business_id', $businessId)
+            ->where('is_deleted', 0)
+            ->first();
+
+        if (!$recipe) {
+            return ['success' => false, 'error' => "Recipe {$recipeId} not found"];
+        }
+
+        $items = DB::table('service_recipe_items')
+            ->where('recipe_id', $recipeId)
+            ->where('is_deleted', 0)
+            ->get();
+
+        $consumedReport = [];
+        $now = now();
+        $dbNow = $now->toDateTimeString();
+
+        foreach ($items as $item) {
+            $totalConsume = (float)$item->consumed_quantity * $serviceCount;
+            $baseQty = (float)$item->base_quantity * $serviceCount;
+
+            $pId = $item->consumed_product_id;
+            $vId = $item->consumed_variant_id;
+
+            // Deduct from stock_balances
+            $target = $this->inspectStockTarget($businessId, $outletId, $pId, $vId);
+            $stockRow = $target['canonicalRow'];
+
+            $balanceAfterUnits = 0.0;
+            if ($stockRow) {
+                $currStockMilli = $target['totalMilli'];
+                $milliQty = $this->unitService->toMilliUnits($baseQty);
+                $newStockMilli = max(0, $currStockMilli - $milliQty);
+                $balanceAfterUnits = $this->unitService->fromMilliUnits($newStockMilli);
+
+                DB::table('stock_balances')
+                    ->where('id', $stockRow->id)
+                    ->update([
+                        'quantity_on_hand' => $balanceAfterUnits,
+                        'updated_at' => $dbNow,
+                    ]);
+            }
+
+            // Allocate batches if available
+            $allocResult = $this->allocateStockBatches($businessId, $outletId, $pId, $vId, $baseQty, 'FIFO');
+            if (!empty($allocResult['allocations'])) {
+                $this->deductBatches($allocResult['allocations']);
+            }
+
+            // Record immutable stock movement
+            $movementId = 'STM-'.strtoupper(\Illuminate\Support\Str::random(24));
+            DB::table('stock_movements')->insert([
+                'id' => $movementId,
+                'document_path' => "stock_movements/{$movementId}",
+                'business_id' => $businessId,
+                'outlet_id' => $outletId,
+                'product_id' => $pId,
+                'variant_id' => $vId,
+                'type' => 'service_consumption',
+                'qty_change' => -$baseQty,
+                'balance_after' => $balanceAfterUnits,
+                'reference_type' => 'service_recipe',
+                'reference_id' => $referenceId ?: $recipeId,
+                'condition' => 'consumed',
+                'effective_base_unit_cost' => $allocResult['effectiveUnitCostPaise'] ?? 0,
+                'created_by' => $userId,
+                'created_at' => $dbNow,
+                'updated_at' => $dbNow,
+            ]);
+
+            $consumedReport[] = [
+                'consumed_product_id' => $pId,
+                'consumed_variant_id' => $vId,
+                'consumed_quantity' => $totalConsume,
+                'unit_id' => $item->unit_id,
+                'base_quantity' => $baseQty,
+                'cogs_paise' => $allocResult['totalCogsPaise'] ?? 0,
+                'movement_id' => $movementId,
+            ];
+        }
+
+        return [
+            'success' => true,
+            'recipe_id' => $recipeId,
+            'recipe_name' => $recipe->name,
+            'service_count' => $serviceCount,
+            'consumed_items' => $consumedReport,
+        ];
+    }
+
+    /**
+     * Mark duplicate stock_balances rows in the same location scope as consolidated after updating the canonical row.
+     *
+     * @param  array<int,object>  $allRows
+     */
+    public function consolidateExtraBalanceRows(
+        object $canonicalRow,
+        array $allRows,
+        string $nowIso,
+        $dbNow
+    ): void {
+        if (count($allRows) <= 1) {
+            return;
+        }
+        foreach ($allRows as $extraRow) {
+            if ((string) $extraRow->id === (string) $canonicalRow->id) {
+                continue;
+            }
+            $ep = json_decode($extraRow->payload ?? '{}', true) ?: [];
+            $ef = $ep['fields'] ?? [];
+            $ef['quantityOnHand'] = 0;
+            $ef['currentStock'] = 0;
+            $ef['consolidatedInto'] = $canonicalRow->id;
+            $ef['updatedAt'] = $nowIso;
+            $ep['fields'] = $ef;
+            $extraUpd = [
+                'is_deleted' => 1,
+                'status' => 'CONSOLIDATED',
+                'updated_at' => $dbNow,
+                'payload' => json_encode($ep),
+            ];
+            if (Schema::hasColumn('stock_balances', 'quantity_on_hand')) {
+                $extraUpd['quantity_on_hand'] = 0;
+            }
+            DB::table('stock_balances')->where('id', $extraRow->id)->update($extraUpd);
+        }
     }
 }

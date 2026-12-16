@@ -6,10 +6,12 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Business\CreateBusinessRequest;
 use App\Http\Responses\ApiResponse;
 use App\Models\User;
+use App\Services\Subscription\SubscriptionLimitEnforcer;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Symfony\Component\HttpFoundation\StreamedResponse;
@@ -90,6 +92,7 @@ class BusinessController extends Controller
         $businessName = trim($request->getBusinessName());
         $normalizedName = strtolower(preg_replace('/\s+/', ' ', $businessName));
         $businessTypeId = trim($request->getBusinessTypeId());
+        $businessSubTypeId = $request->getBusinessSubTypeId();
         $email = strtolower(trim((string) $request->email));
         $phone = trim((string) $request->phone);
         $address = trim((string) $request->address);
@@ -161,12 +164,18 @@ class BusinessController extends Controller
         }
 
         if ($initialLogoBytes !== null) {
+            if (strlen($initialLogoBytes) > 2 * 1024 * 1024) {
+                return ApiResponse::error('Logo image exceeds maximum allowed size of 2 MB.', 422, ['logo' => ['Logo file size must not exceed 2 MB.']], 'LOGO_TOO_LARGE');
+            }
             $mime = $this->detectImageMimeType($initialLogoBytes);
             $extMap = ['image/png' => 'png', 'image/jpeg' => 'jpg', 'image/jpg' => 'jpg', 'image/webp' => 'webp'];
-            $ext = $mime !== null ? ($extMap[$mime] ?? 'png') : 'png';
+            if ($mime === null || ! isset($extMap[$mime])) {
+                return ApiResponse::error('Unsupported logo format. Allowed formats: PNG, JPG, JPEG, WEBP.', 422, ['logo' => ['Logo must be a valid PNG, JPG, JPEG, or WEBP image.']], 'LOGO_INVALID_FORMAT');
+            }
+            $ext = $extMap[$mime];
             $logoVersion = now()->format('YmdHis').'_'.Str::lower(Str::random(6));
             $logoPath = "business_logos/{$businessId}_{$logoVersion}.{$ext}";
-            Storage::disk('public')->put($logoPath, $initialLogoBytes);
+            Storage::disk('private')->put($logoPath, $initialLogoBytes);
             $logoUrl = route('api.v1.businesses.logo', ['id' => $businessId], false).'?v='.$logoVersion;
             $logoHash = hash('sha256', $initialLogoBytes);
             $logoMimeType = $mime === 'image/jpg' ? 'image/jpeg' : $mime;
@@ -187,8 +196,6 @@ class BusinessController extends Controller
                 'height' => $logoHeight,
                 'uploadedAt' => $now,
             ];
-        } elseif ($request->filled('logo_url')) {
-            $logoUrl = (string) $request->input('logo_url');
         }
 
         $businessFields = [
@@ -237,7 +244,8 @@ class BusinessController extends Controller
             $ownerUid,
             $normalizedName,
             $businessFields,
-            $nowDb
+            $nowDb,
+            $businessSubTypeId
         ) {
             // Save Business
             DB::table('businesses')->insert([
@@ -245,6 +253,7 @@ class BusinessController extends Controller
                 'document_path' => "businesses/$businessId",
                 'business_id' => $businessId,
                 'outlet_id' => null,
+                'business_sub_type_id' => $businessSubTypeId,
                 'status' => 'active',
                 'is_deleted' => 0,
                 'created_at' => $nowDb,
@@ -345,7 +354,7 @@ class BusinessController extends Controller
         }
         $businessOwnerUid = $bOwnerUid ?: (string) ($businessRow->owner_uid ?? $userId);
 
-        if (! \Illuminate\Support\Facades\Schema::hasTable('outlets')) {
+        if (! Schema::hasTable('outlets')) {
             return ApiResponse::success([], 'Outlets retrieved successfully.');
         }
 
@@ -474,6 +483,9 @@ class BusinessController extends Controller
             return ApiResponse::error('Unauthorized to create outlets for this business.', 403);
         }
 
+        app(SubscriptionLimitEnforcer::class)
+            ->enforceResourceLimit($businessId, 'max_outlets');
+
         // 2. Validate input
         $request->validate([
             'outlet_name' => ['sometimes', 'required', 'string', 'min:2', 'max:100'],
@@ -570,6 +582,10 @@ class BusinessController extends Controller
         $user = $request->user();
         $businessId = $id;
 
+        if (! $user || ! $user->canAccessBusiness($businessId)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+        }
+
         $outletRow = DB::table('outlets')
             ->where('id', $outletId)
             ->where('business_id', $businessId)
@@ -632,6 +648,11 @@ class BusinessController extends Controller
      */
     public function settings(Request $request, string $id): JsonResponse
     {
+        $user = $request->user();
+        if (! $user || ! $user->canAccessBusiness($id)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+        }
+
         $row = DB::table('businesses')->where('id', $id)->where('is_deleted', 0)->first();
         if (! $row) {
             return ApiResponse::error('Business not found.', 404);
@@ -665,6 +686,11 @@ class BusinessController extends Controller
      */
     public function saveSettings(Request $request, string $id): JsonResponse
     {
+        $user = $request->user();
+        if (! $user || ! $user->canAccessBusiness($id)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+        }
+
         $row = DB::table('businesses')->where('id', $id)->where('is_deleted', 0)->first();
         if (! $row) {
             return ApiResponse::error('Business not found.', 404);
@@ -676,7 +702,47 @@ class BusinessController extends Controller
             $fields = SyncController::decodeFields($fields);
         }
 
-        $newSettings = $request->all();
+        $newSettings = $request->validate([
+            'invoicePrefix' => 'sometimes|nullable|string|max:32',
+            'nextInvoiceNumber' => 'sometimes|integer|min:1',
+            'defaultPaymentMode' => 'sometimes|nullable|string|max:40',
+            'enableGST' => 'sometimes|boolean',
+            'printFormat' => 'sometimes|nullable|string|max:60',
+            'termsAndConditions' => 'sometimes|nullable|string|max:5000',
+            'invoiceTerms' => 'sometimes|nullable|string|max:5000',
+            'customPrintWidthMm' => 'sometimes|numeric|min:20|max:400',
+            'alwaysAskPrintFormat' => 'sometimes|boolean',
+            'showUpiQr' => 'sometimes|boolean',
+            'showBankDetails' => 'sometimes|boolean',
+            'bankName' => 'sometimes|nullable|string|max:160',
+            'bankAccountNumber' => 'sometimes|nullable|string|max:64',
+            'bankIfsc' => 'sometimes|nullable|string|max:32',
+            'bankAccountName' => 'sometimes|nullable|string|max:160',
+            'upiId' => 'sometimes|nullable|string|max:160',
+            'gstMode' => 'sometimes|nullable|string|max:40',
+            'showHsnSummary' => 'sometimes|boolean',
+            'defaultGstRate' => 'sometimes|numeric|min:0|max:100',
+            'allowNegativeStock' => 'sometimes|boolean',
+            'lowStockThreshold' => 'sometimes|integer|min:0',
+            'autoGenerateBarcode' => 'sometimes|boolean',
+            'roundOffPaise' => 'sometimes|boolean',
+            'emailReceipts' => 'sometimes|boolean',
+            'signatureEnabled' => 'sometimes|boolean',
+            'signatoryName' => 'sometimes|nullable|string|max:160',
+            'signatoryDesignation' => 'sometimes|nullable|string|max:160',
+            'businessShortCode' => 'sometimes|nullable|string|max:24',
+            'invoiceShortCode' => 'sometimes|nullable|string|max:24',
+            'taxMode' => 'sometimes|nullable|string|max:40',
+            'taxStructure' => 'sometimes|nullable|string|max:40',
+            'currency' => 'sometimes|nullable|string|max:16',
+            'showLogoOnInvoice' => 'sometimes|boolean',
+            'showSignatureOnInvoice' => 'sometimes|boolean',
+            'enableThermalPrint' => 'sometimes|boolean',
+            'autoPrintInvoice' => 'sometimes|boolean',
+            'paperSize' => 'sometimes|nullable|string|max:40',
+            'footerText' => 'sometimes|nullable|string|max:1000',
+        ]);
+
         $fields['settings'] = array_merge($fields['settings'] ?? [], $newSettings);
 
         $signatureUpdates = [];
@@ -963,7 +1029,7 @@ class BusinessController extends Controller
         $ext = $allowedMimes[$mimeType];
         $version = now()->format('YmdHis').'_'.Str::lower(Str::random(6));
         $assetPath = "{$cfg['directory']}/{$id}_{$version}.{$ext}";
-        Storage::disk('public')->put($assetPath, $rawBytes);
+        Storage::disk('private')->put($assetPath, $rawBytes);
 
         $hash = hash('sha256', $rawBytes);
         $assetUrl = route($cfg['routeName'], ['id' => $id], false).'?v='.$version;
@@ -1076,6 +1142,11 @@ class BusinessController extends Controller
 
     private function streamBusinessAsset(Request $request, string $id, string $prefix, string $historyKey, string $label): StreamedResponse|JsonResponse
     {
+        $user = $request->user();
+        if (! $user || ! $user->canAccessBusiness($id)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+        }
+
         $row = DB::table('businesses')->where('id', $id)->first();
         if (! $row) {
             return ApiResponse::error('Business not found.', 404);
@@ -1110,18 +1181,35 @@ class BusinessController extends Controller
             $mimeType = $fields["{$prefix}MimeType"] ?? null;
         }
 
-        if (! $assetPath || ! Storage::disk('public')->exists($assetPath)) {
+        if (
+            ! is_string($assetPath) ||
+            $assetPath === '' ||
+            str_contains($assetPath, '..') ||
+            ! preg_match('/^(business_logos|business_signatures)\/[A-Za-z0-9._-]+$/', $assetPath)
+        ) {
+            return ApiResponse::error("{$label} not found.", 404);
+        }
+
+        $disk = null;
+        if (Storage::disk('private')->exists($assetPath)) {
+            $disk = 'private';
+        } elseif (Storage::disk('public')->exists($assetPath)) {
+            $disk = 'public';
+        }
+
+        if ($disk === null) {
             return ApiResponse::error("{$label} not found.", 404);
         }
 
         $headers = [
-            'Cache-Control' => $isVersioned ? 'public, max-age=31536000, immutable' : 'no-cache, must-revalidate',
+            'Cache-Control' => $isVersioned ? 'private, max-age=31536000, immutable' : 'private, no-cache, must-revalidate',
+            'X-Content-Type-Options' => 'nosniff',
         ];
         if (! empty($mimeType)) {
             $headers['Content-Type'] = $mimeType;
         }
 
-        return Storage::disk('public')->response($assetPath, null, $headers);
+        return Storage::disk($disk)->response($assetPath, null, $headers);
     }
 
     /**
@@ -1304,7 +1392,7 @@ class BusinessController extends Controller
 
     private function syncBusinessSettingsFields(string $businessId, array $meta, string $nowIso): void
     {
-        if (! \Illuminate\Support\Facades\Schema::hasTable('business_settings')) {
+        if (! Schema::hasTable('business_settings')) {
             return;
         }
 

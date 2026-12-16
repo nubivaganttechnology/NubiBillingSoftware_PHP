@@ -120,9 +120,38 @@ class PayrollController extends Controller
         if (! $businessId) {
             return ApiResponse::error('A business context is required to configure salary.', 422, null, 'VALIDATION_ERROR');
         }
+        if (! $user->canAccessBusiness((string) $businessId)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+        }
 
         $employeeId = $validated['employee_id'] ?? $validated['employeeId'];
         $outletId = $validated['outlet_id'] ?? $validated['outletId'] ?? null;
+        $employeeRow = DB::table('employees')->where('id', $employeeId)->where('is_deleted', 0)->first();
+        if (! $employeeRow) {
+            return ApiResponse::error('The selected employee was not found.', 404, null, 'EMPLOYEE_NOT_FOUND');
+        }
+        $empPayload = json_decode((string) $employeeRow->payload, true) ?: [];
+        $empFields = $this->decodeFields($empPayload['fields'] ?? $empPayload);
+        $empBusinesses = $empFields['businessIds'] ?? [];
+        if (! is_array($empBusinesses)) {
+            $empBusinesses = [$empBusinesses];
+        }
+        if ($employeeRow->business_id && ! in_array((string) $employeeRow->business_id, array_map('strval', $empBusinesses), true)) {
+            $empBusinesses[] = (string) $employeeRow->business_id;
+        }
+        if (! in_array((string) $businessId, array_map('strval', $empBusinesses), true)) {
+            return ApiResponse::error('The selected employee does not belong to this business.', 403, null, 'EMPLOYEE_SCOPE_MISMATCH');
+        }
+        if ($outletId !== null && $outletId !== '') {
+            $outletExists = DB::table('outlets')
+                ->where('id', $outletId)
+                ->where('business_id', $businessId)
+                ->where('is_deleted', 0)
+                ->exists();
+            if (! $outletExists) {
+                return ApiResponse::error('Outlet does not belong to this business.', 403, null, 'OUTLET_FORBIDDEN');
+            }
+        }
         $employeeRow = DB::table('employees')
             ->where('id', $employeeId)
             ->where('is_deleted', 0)
@@ -446,6 +475,9 @@ class PayrollController extends Controller
         $businessId = $validated['business_id'] ?? $validated['businessId'] ?? $request->header('X-Business-Id');
         if (! $businessId) {
             return ApiResponse::error('A business context is required for payroll approval.', 422, null, 'VALIDATION_ERROR');
+        }
+        if (! $user->canAccessBusiness((string) $businessId)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
         }
 
         $month = (int) ($validated['periodMonth'] ?? now()->month);
@@ -797,6 +829,32 @@ class PayrollController extends Controller
 
         $employeeId = $validated['employee_id'] ?? $validated['employeeId'];
         $outletId = $validated['outlet_id'] ?? $validated['outletId'] ?? null;
+        $employeeRow = DB::table('employees')->where('id', $employeeId)->where('is_deleted', 0)->first();
+        if (! $employeeRow) {
+            return ApiResponse::error('The selected employee was not found.', 404, null, 'EMPLOYEE_NOT_FOUND');
+        }
+        $empPayload = json_decode((string) $employeeRow->payload, true) ?: [];
+        $empFields = $this->decodeFields($empPayload['fields'] ?? $empPayload);
+        $empBusinesses = $empFields['businessIds'] ?? [];
+        if (! is_array($empBusinesses)) {
+            $empBusinesses = [$empBusinesses];
+        }
+        if ($employeeRow->business_id && ! in_array((string) $employeeRow->business_id, array_map('strval', $empBusinesses), true)) {
+            $empBusinesses[] = (string) $employeeRow->business_id;
+        }
+        if (! in_array((string) $businessId, array_map('strval', $empBusinesses), true)) {
+            return ApiResponse::error('The selected employee does not belong to this business.', 403, null, 'EMPLOYEE_SCOPE_MISMATCH');
+        }
+        if ($outletId !== null && $outletId !== '') {
+            $outletExists = DB::table('outlets')
+                ->where('id', $outletId)
+                ->where('business_id', $businessId)
+                ->where('is_deleted', 0)
+                ->exists();
+            if (! $outletExists) {
+                return ApiResponse::error('Outlet does not belong to this business.', 403, null, 'OUTLET_FORBIDDEN');
+            }
+        }
         $amountPaise = (int) $validated['amountPaise'];
         $type = strtoupper($validated['type'] ?? 'ADVANCE');
         $txType = strtoupper($validated['transactionType'] ?? ($type === 'SALARY_PAYMENT' ? 'SALARY_PAYMENT' : 'CASH_ADVANCE'));
@@ -1327,13 +1385,18 @@ class PayrollController extends Controller
         $userEmployeeRow = DB::table('employees')->where('is_deleted', 0)->get()->first(function ($r) use ($userId): bool {
             $p = json_decode($r->payload, true) ?: [];
             $f = $this->decodeFields($p['fields'] ?? $p);
+
             return (string) ($f['uid'] ?? '') === $userId || (string) $r->id === $userId;
         });
 
         $userEmployeeId = $userEmployeeRow ? (string) $userEmployeeRow->id : null;
         $requestedEmployeeId = $request->query('employee_id') ?? $request->query('employeeId');
 
-        $isOwnerOrAdmin = $user->isAdmin() || ($businessId && $user->canAccessBusiness($businessId));
+        if ($businessId && ! $user->canAccessBusiness((string) $businessId)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+        }
+
+        $isOwnerOrAdmin = $user->isAdmin() || ($businessId && $user->canAccessBusiness($businessId) && strtoupper((string) $user->role) !== 'STAFF');
         $authorization = app(EmployeePermissionService::class);
         $hasSalaryPerm = $authorization->isAuthorized($user, ['salary.view', 'staff_salary', 'salary.manage']);
 
@@ -1354,6 +1417,7 @@ class PayrollController extends Controller
                     $p = json_decode($r->payload, true) ?: [];
                     $f = $this->decodeFields($p['fields'] ?? $p);
                     $bIds = (array) ($f['businessIds'] ?? (isset($f['businessId']) ? [$f['businessId']] : []));
+
                     return in_array((string) $businessId, array_map('strval', $bIds), true);
                 });
                 $targetEmployeeId = $firstEmp ? (string) $firstEmp->id : null;
@@ -1371,10 +1435,18 @@ class PayrollController extends Controller
 
         $empPayload = json_decode($employeeRow->payload, true) ?: [];
         $empFields = $this->decodeFields($empPayload['fields'] ?? $empPayload);
+        $empBusinessIds = (array) ($empFields['businessIds'] ?? (isset($empFields['businessId']) ? [$empFields['businessId']] : []));
+        if ($employeeRow->business_id && ! in_array((string) $employeeRow->business_id, array_map('strval', $empBusinessIds), true)) {
+            $empBusinessIds[] = (string) $employeeRow->business_id;
+        }
+        $empBusinessIds = array_values(array_unique(array_filter(array_map('strval', $empBusinessIds))));
 
         if (! $businessId) {
-            $businessIds = (array) ($empFields['businessIds'] ?? (isset($empFields['businessId']) ? [$empFields['businessId']] : []));
-            $businessId = $businessIds[0] ?? $employeeRow->business_id;
+            $businessId = $empBusinessIds[0] ?? $employeeRow->business_id;
+        }
+
+        if (! $businessId || ! $user->canAccessBusiness((string) $businessId) || (! empty($empBusinessIds) && ! in_array((string) $businessId, $empBusinessIds, true))) {
+            return ApiResponse::error('Unauthorized: Employee does not belong to your authorized business.', 403, null, 'FORBIDDEN');
         }
 
         $rawJoiningDate = $empFields['joiningDate'] ?? $empFields['joining_date'] ?? $employeeRow->created_at;
@@ -1439,7 +1511,7 @@ class PayrollController extends Controller
             $pStartCarbon = Carbon::parse($pf['periodStart'] ?? '')->setTimezone('Asia/Kolkata');
             $m = (int) ($pf['periodMonth'] ?? $pStartCarbon->month);
             $y = (int) ($pf['periodYear'] ?? $pStartCarbon->year);
-            $periodsMap["{$y}-" . str_pad((string)$m, 2, '0', STR_PAD_LEFT)] = [
+            $periodsMap["{$y}-".str_pad((string) $m, 2, '0', STR_PAD_LEFT)] = [
                 'periodId' => (string) $pr->id,
                 ...$pf,
             ];
@@ -1563,7 +1635,7 @@ class PayrollController extends Controller
                 'status' => $status,
                 'isApproved' => ($period !== null),
                 'absentDates' => $absentDates,
-                'calculationNote' => "{$payableDays} days payable @ " . number_format($dailyRate, 2) . "/day (Deduction: {$absentDays} days absent = " . number_format($absentDeduction, 2) . ")",
+                'calculationNote' => "{$payableDays} days payable @ ".number_format($dailyRate, 2)."/day (Deduction: {$absentDays} days absent = ".number_format($absentDeduction, 2).')',
             ];
 
             $cursor = $cursor->copy()->addMonth();

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Models\SyncDeadLetterQueue;
+use App\Services\Security\DiagnosticPrivacyService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -31,6 +32,12 @@ class SyncReplayController extends Controller
         $user = $request->user();
         $tenantId = $request->input('tenant_id') ?? $user->tenant_id ?? 'TENANT-DEFAULT';
         $businessId = $request->input('business_id') ?? $user->business_id;
+        if ($businessId !== null && $businessId !== '' && ! $user->canAccessBusiness((string) $businessId)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Forbidden business scope for sync replay.',
+            ], 403);
+        }
 
         $outboxRows = $request->input('outbox_rows', []);
         $writes = $request->input('writes', []);
@@ -42,24 +49,24 @@ class SyncReplayController extends Controller
             ], 422);
         }
 
-        $receiptId = 'REPLAY-' . strtoupper(Str::random(12));
+        $receiptId = 'REPLAY-'.strtoupper(Str::random(12));
         $succeeded = 0;
         $failedToDlq = 0;
         $results = [];
 
         // Normalize outboxRows to writes if provided
         $normalizedWrites = [];
-        if (!empty($outboxRows)) {
+        if (! empty($outboxRows)) {
             foreach ($outboxRows as $row) {
                 $collection = $row['entityType'] ?? $row['collection'] ?? null;
                 $docId = $row['documentId'] ?? $row['id'] ?? null;
-                $operation = strtoupper((string)($row['operation'] ?? 'UPDATE'));
+                $operation = strtoupper((string) ($row['operation'] ?? 'UPDATE'));
                 $batchId = $row['batchId'] ?? null;
 
                 $rawPayload = $row['payloadJson'] ?? $row['payload'] ?? [];
                 $fields = is_string($rawPayload) ? (json_decode($rawPayload, true) ?: []) : $rawPayload;
 
-                if (!$collection || !$docId) {
+                if (! $collection || ! $docId) {
                     continue;
                 }
 
@@ -94,6 +101,7 @@ class SyncReplayController extends Controller
                 $subRequest = Request::create('/api/v1/sync/commit', 'POST', [
                     'writes' => [$write],
                 ]);
+                $subRequest->setUserResolver(fn () => $user);
                 $response = $this->syncController->commit($subRequest);
 
                 if ($response->getStatusCode() === 200) {
@@ -104,14 +112,14 @@ class SyncReplayController extends Controller
                         'status' => 'COMMITTED',
                     ];
                 } else {
-                    throw new \Exception('Sync commit returned status ' . $response->getStatusCode());
+                    throw new \Exception('Sync commit returned status '.$response->getStatusCode());
                 }
             } catch (\Throwable $e) {
                 DB::rollBack();
                 $failedToDlq++;
 
                 $collection = $meta['collection'] ?? 'unknown';
-                $docId = $meta['docId'] ?? (string)Str::uuid();
+                $docId = $meta['docId'] ?? (string) Str::uuid();
                 $batchId = $meta['batchId'] ?? null;
 
                 SyncDeadLetterQueue::create([
@@ -121,15 +129,15 @@ class SyncReplayController extends Controller
                     'document_id' => $docId,
                     'batch_id' => $batchId,
                     'error_code' => 'REPLAY_VALIDATION_ERROR',
-                    'error_message' => $e->getMessage(),
-                    'payload' => $meta['payload'] ?? $write,
+                    'error_message' => DiagnosticPrivacyService::sanitizeText($e->getMessage(), 500),
+                    'payload' => DiagnosticPrivacyService::redactValue($meta['payload'] ?? $write, null, (string) $collection),
                     'status' => 'FAILED',
                 ]);
 
                 $results[] = [
                     'target' => $docId,
                     'status' => 'QUEUED_IN_DLQ',
-                    'error' => $e->getMessage(),
+                    'error' => DiagnosticPrivacyService::sanitizeText($e->getMessage(), 300),
                 ];
             }
         }
@@ -191,6 +199,7 @@ class SyncReplayController extends Controller
             $subRequest = Request::create('/api/v1/sync/commit', 'POST', [
                 'writes' => [$write],
             ]);
+            $subRequest->setUserResolver(fn () => $user);
             $response = $this->syncController->commit($subRequest);
 
             if ($response->getStatusCode() === 200) {
@@ -206,13 +215,14 @@ class SyncReplayController extends Controller
                     'message' => 'DLQ item reprocessed successfully into MySQL.',
                 ]);
             } else {
-                throw new \Exception('Re-commit failed with status ' . $response->getStatusCode());
+                throw new \Exception('Re-commit failed with status '.$response->getStatusCode());
             }
         } catch (\Throwable $e) {
             DB::rollBack();
+
             return response()->json([
                 'status' => 'error',
-                'message' => 'Failed to reprocess DLQ item: ' . $e->getMessage(),
+                'message' => 'Failed to reprocess DLQ item: '.$e->getMessage(),
             ], 422);
         }
     }
@@ -241,6 +251,13 @@ class SyncReplayController extends Controller
      */
     public function sendCommand(Request $request, string $sessionId): JsonResponse
     {
+        if (! DiagnosticPrivacyService::isValidSessionId($sessionId)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Invalid session identifier.',
+            ], 422);
+        }
+
         $validated = $request->validate([
             'command' => 'required|string|in:FORCE_RESYNC,RESOLVE_CONFLICTS,UPLOAD_SYNC_DIAGNOSTIC,CLEAR_RESOLVED_CONFLICTS',
         ]);
@@ -257,22 +274,34 @@ class SyncReplayController extends Controller
     }
 
     /**
-     * Download the raw uploaded diagnostic package for a session.
+     * Download the redacted diagnostic package for a session.
      */
     public function downloadDiagnostic(string $sessionId)
     {
+        if (! DiagnosticPrivacyService::isValidSessionId($sessionId)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Invalid session identifier.',
+            ], 422);
+        }
+
         $path = "sync_diagnostics/{$sessionId}.json";
-        if (!Storage::disk('local')->exists($path)) {
+        if (! Storage::disk('local')->exists($path)) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'Diagnostic package not found for this session.',
             ], 404);
         }
 
-        $raw = Storage::disk('local')->get($path);
-        return response($raw, 200, [
+        $decoded = json_decode((string) Storage::disk('local')->get($path), true);
+        $redacted = DiagnosticPrivacyService::redactValue(is_array($decoded) ? $decoded : []);
+        $encoded = (string) json_encode($redacted, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+        return response($encoded, 200, [
             'Content-Type' => 'application/json',
             'Content-Disposition' => "attachment; filename=\"sync_diagnostic_{$sessionId}.json\"",
+            'X-Content-Type-Options' => 'nosniff',
+            'Cache-Control' => 'private, no-store',
         ]);
     }
 
@@ -281,6 +310,13 @@ class SyncReplayController extends Controller
      */
     public function requestRemoteDiagnostic(string $sessionId): JsonResponse
     {
+        if (! DiagnosticPrivacyService::isValidSessionId($sessionId)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Invalid session identifier.',
+            ], 422);
+        }
+
         Cache::put("remote_cmd:$sessionId", 'UPLOAD_SYNC_DIAGNOSTIC', now()->addMinutes(15));
 
         return response()->json([
@@ -291,12 +327,19 @@ class SyncReplayController extends Controller
     }
 
     /**
-     * Fetch the uploaded diagnostic package and corresponding MySQL records for comparison.
+     * Fetch the redacted diagnostic package and redacted MySQL records for comparison.
      */
     public function getRemoteDiagnostic(string $sessionId): JsonResponse
     {
+        if (! DiagnosticPrivacyService::isValidSessionId($sessionId)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Invalid session identifier.',
+            ], 422);
+        }
+
         $path = "sync_diagnostics/{$sessionId}.json";
-        if (!Storage::disk('local')->exists($path)) {
+        if (! Storage::disk('local')->exists($path)) {
             return response()->json([
                 'status' => 'pending',
                 'message' => 'Diagnostic package not yet uploaded or pending next heartbeat.',
@@ -305,20 +348,24 @@ class SyncReplayController extends Controller
         }
 
         $raw = Storage::disk('local')->get($path);
-        $diagnostic = json_decode($raw, true) ?: [];
-        $tenantId = $diagnostic['tenant_id'] ?? null;
+        $diagnosticRaw = json_decode($raw, true) ?: [];
+        $tenantId = $diagnosticRaw['tenant_id'] ?? null;
+        $diagnostic = DiagnosticPrivacyService::redactValue($diagnosticRaw);
 
-        // Fetch corresponding MySQL records for comparison
+        // Fetch corresponding MySQL records for structural comparison with PII/financial fields redacted
         $mysqlRecords = [];
         if ($tenantId) {
             $collections = ['invoices', 'products', 'customers', 'stock_balances'];
             foreach ($collections as $col) {
                 if (Schema::hasTable($col)) {
-                    $mysqlRecords[$col] = DB::table($col)
+                    $rows = DB::table($col)
                         ->where('tenant_id', $tenantId)
                         ->orderBy('updated_at', 'desc')
                         ->limit(20)
-                        ->get();
+                        ->get()
+                        ->map(fn ($r) => (array) $r)
+                        ->all();
+                    $mysqlRecords[$col] = DiagnosticPrivacyService::redactRows($rows, $col);
                 }
             }
         }

@@ -3,6 +3,8 @@
 use App\Http\Middleware\CheckAppMaintenance;
 use App\Http\Middleware\EnsureAdmin;
 use App\Http\Middleware\EnsurePermission;
+use App\Http\Middleware\EnsurePlatformSuperUser;
+use App\Http\Middleware\EnsureSubscriptionEntitlement;
 use App\Http\Middleware\EnsureUserIsActive;
 use App\Http\Middleware\SecurityHeaders;
 use App\Http\Responses\ApiResponse;
@@ -44,6 +46,8 @@ return Application::configure(basePath: dirname(__DIR__))
             'active' => EnsureUserIsActive::class,
             'admin' => EnsureAdmin::class,
             'permission' => EnsurePermission::class,
+            'subscribed' => EnsureSubscriptionEntitlement::class,
+            'superuser' => EnsurePlatformSuperUser::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {

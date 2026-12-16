@@ -4,6 +4,11 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Services\BusinessCatalogueIdentifierCompatibility;
+use App\Services\InventoryStockService;
+use App\Services\ProductFieldConfigService;
+use App\Services\ProductMasterContextResolver;
+use App\Services\Subscription\SubscriptionLimitEnforcer;
 use App\Services\UnitConversionService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -17,40 +22,76 @@ use Illuminate\Validation\ValidationException;
 class ProductController extends Controller
 {
     public function __construct(private readonly UnitConversionService $unitService = new UnitConversionService) {}
+
     public static function extractInt($val, int $default = 0): int
     {
-        if ($val === null) return $default;
-        if (is_int($val)) return $val;
-        if (is_numeric($val)) return (int) $val;
-        if (is_array($val)) {
-            if (isset($val['integerValue'])) return (int) $val['integerValue'];
-            if (isset($val['doubleValue'])) return (int) round((float) $val['doubleValue']);
-            if (isset($val['stringValue'])) return (int) $val['stringValue'];
+        if ($val === null) {
+            return $default;
         }
+        if (is_int($val)) {
+            return $val;
+        }
+        if (is_numeric($val)) {
+            return (int) $val;
+        }
+        if (is_array($val)) {
+            if (isset($val['integerValue'])) {
+                return (int) $val['integerValue'];
+            }
+            if (isset($val['doubleValue'])) {
+                return (int) round((float) $val['doubleValue']);
+            }
+            if (isset($val['stringValue'])) {
+                return (int) $val['stringValue'];
+            }
+        }
+
         return $default;
     }
 
     public static function extractFloat($val, float $default = 0.0): float
     {
-        if ($val === null) return $default;
-        if (is_float($val) || is_int($val)) return (float) $val;
-        if (is_numeric($val)) return (float) $val;
-        if (is_array($val)) {
-            if (isset($val['doubleValue'])) return (float) $val['doubleValue'];
-            if (isset($val['integerValue'])) return (float) $val['integerValue'];
-            if (isset($val['stringValue'])) return (float) $val['stringValue'];
+        if ($val === null) {
+            return $default;
         }
+        if (is_float($val) || is_int($val)) {
+            return (float) $val;
+        }
+        if (is_numeric($val)) {
+            return (float) $val;
+        }
+        if (is_array($val)) {
+            if (isset($val['doubleValue'])) {
+                return (float) $val['doubleValue'];
+            }
+            if (isset($val['integerValue'])) {
+                return (float) $val['integerValue'];
+            }
+            if (isset($val['stringValue'])) {
+                return (float) $val['stringValue'];
+            }
+        }
+
         return $default;
     }
 
     public static function extractString($val, string $default = ''): string
     {
-        if ($val === null) return $default;
-        if (is_string($val)) return $val;
-        if (is_array($val)) {
-            if (isset($val['stringValue'])) return (string) $val['stringValue'];
-            if (isset($val['integerValue'])) return (string) $val['integerValue'];
+        if ($val === null) {
+            return $default;
         }
+        if (is_string($val)) {
+            return $val;
+        }
+        if (is_array($val)) {
+            if (isset($val['stringValue'])) {
+                return (string) $val['stringValue'];
+            }
+            if (isset($val['integerValue'])) {
+                return (string) $val['integerValue'];
+            }
+        }
+
         return (string) $val;
     }
 
@@ -96,7 +137,10 @@ class ProductController extends Controller
     public function index(Request $request): JsonResponse
     {
         $user = $request->user();
-        $userId = $user ? (string) $user->id : (string) ($request->header('X-User-Id') ?? 'USR-OWNER-001');
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
+        $userId = (string) $user->id;
 
         $businessId = $request->query('business_id') ?? $request->query('businessId') ?? $request->header('X-Business-Id');
         $outletId = $request->query('outlet_id') ?? $request->query('outletId') ?? $request->header('X-Outlet-Id');
@@ -366,7 +410,7 @@ class ProductController extends Controller
             if (($rawInvBehaviour === null || $rawInvBehaviour === '') && $stockSvc->isSandOrGravelCftProduct($fields, $prodVariants[0] ?? null)) {
                 $hasOpts = ! empty($purchaseOptionsByProduct[$prodId] ?? []);
                 if ($hasOpts || count($prodVariants) > 1) {
-                    $invBehaviour = \App\Services\InventoryStockService::BEHAVIOUR_UNIFIED_PARENT;
+                    $invBehaviour = InventoryStockService::BEHAVIOUR_UNIFIED_PARENT;
                 }
             }
 
@@ -412,6 +456,8 @@ class ProductController extends Controller
                 'isActive' => (($fields['status'] ?? 'ACTIVE') === 'ACTIVE'),
                 'quantitySlabs' => $fields['quantitySlabs'] ?? $fields['quantity_slabs'] ?? [],
                 'attributeValues' => ! empty($fields['attributeValues']) ? $fields['attributeValues'] : (object) [],
+                'customFields' => ! empty($fields['customFields']) ? $fields['customFields'] : (object) [],
+                'customFieldConfigVersion' => (int) ($fields['customFieldConfigVersion'] ?? 0),
                 'variants' => $prodVariants,
                 'createdAt' => $fields['createdAt'] ?? $row->created_at,
                 'updatedAt' => $fields['updatedAt'] ?? $row->updated_at,
@@ -621,6 +667,8 @@ class ProductController extends Controller
             'isActive' => (($fields['status'] ?? 'ACTIVE') === 'ACTIVE'),
             'quantitySlabs' => $fields['quantitySlabs'] ?? $fields['quantity_slabs'] ?? [],
             'attributeValues' => ! empty($fields['attributeValues']) ? $fields['attributeValues'] : (object) [],
+            'customFields' => ! empty($fields['customFields']) ? $fields['customFields'] : (object) [],
+            'customFieldConfigVersion' => (int) ($fields['customFieldConfigVersion'] ?? 0),
             'variants' => $variants,
             'purchaseOptions' => $purchaseOptions,
             'createdAt' => $fields['createdAt'] ?? $row->created_at,
@@ -789,7 +837,10 @@ class ProductController extends Controller
     {
         $this->mergeMultipartPayload($request);
         $user = $request->user();
-        $userId = $user ? (string) $user->id : (string) ($request->header('X-User-Id') ?? 'USR-OWNER-001');
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
+        $userId = (string) $user->id;
 
         $request->validate([
             'business_id' => ['sometimes', 'required', 'string'],
@@ -821,18 +872,48 @@ class ProductController extends Controller
             'variants' => ['nullable', 'array'],
             'quantity_slabs' => ['nullable', 'array'],
             'quantitySlabs' => ['nullable', 'array'],
+            'custom_fields' => ['nullable', 'array'],
+            'customFields' => ['nullable', 'array'],
         ]);
 
-        $businessId = trim((string) ($request->input('business_id') ?? $request->input('businessId') ?? ''));
+        $businessId = trim((string) ($request->input('business_id') ?? $request->input('businessId') ?? $request->header('X-Business-Id') ?? $user->defaultBusinessId() ?? ''));
+        if ($businessId === '' || ! $user->canAccessBusiness($businessId)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+        }
+
+        app(SubscriptionLimitEnforcer::class)
+            ->enforceResourceLimit($businessId, 'max_products');
         $outletId = $request->input('outlet_id') ?? $request->input('outletId');
-        $name = trim((string) ($request->input('name') ?? $request->input('productName') ?? ''));
-        $productCode = trim((string) ($request->input('product_code') ?? $request->input('productCode') ?? 'PRD-'.strtoupper(Str::random(6))));
+        if ($outletId !== null && $outletId !== '') {
+            $outletExists = DB::table('outlets')
+                ->where('id', $outletId)
+                ->where('business_id', $businessId)
+                ->where('is_deleted', 0)
+                ->exists();
+            if (! $outletExists) {
+                return ApiResponse::error('Outlet does not belong to this business.', 403, null, 'FORBIDDEN');
+            }
+        }
+        $name = preg_replace('/\s+/', ' ', trim((string) ($request->input('name') ?? $request->input('productName') ?? ''))) ?? '';
+        if (mb_strlen($name) < 2 || mb_strlen($name) > 255) {
+            return ApiResponse::error(
+                'Product name must be between 2 and 255 characters.',
+                422,
+                ['name' => ['Product name must be between 2 and 255 characters.']],
+                'VALIDATION_ERROR'
+            );
+        }
+        $productCodeInput = trim((string) ($request->input('product_code') ?? $request->input('productCode') ?? ''));
+        $productCode = $productCodeInput !== '' ? $productCodeInput : 'PRD-'.strtoupper(Str::random(6));
         $brand = $request->input('brand');
         $brandId = $request->input('brand_id') ?? $request->input('brandId');
+        $brandId = is_string($brandId) && trim($brandId) !== '' ? trim($brandId) : null;
         $category = $request->input('category');
         $categoryId = $request->input('category_id') ?? $request->input('categoryId');
         $subcategory = $request->input('subcategory');
         $subcategoryId = $request->input('subcategoryId');
+        $masterProductIdRaw = trim((string) ($request->input('master_product_id') ?? $request->input('masterProductId') ?? ''));
+        $masterProductId = $masterProductIdRaw !== '' ? $masterProductIdRaw : null;
         $description = $request->input('description');
         $productImage = $request->input('product_image') ?? $request->input('productImage');
         if ($request->hasFile('product_image_file')) {
@@ -840,9 +921,78 @@ class ProductController extends Controller
             $productImage = Storage::disk('public')->url($imagePath);
         }
         $defaultGstRateBps = (int) ($request->input('default_gst_rate_bps') ?? $request->input('defaultGstRateBps') ?? 0);
+        if ($defaultGstRateBps < 0 || $defaultGstRateBps > 2800) {
+            return ApiResponse::error(
+                'GST must be between 0 and 28%.',
+                422,
+                ['default_gst_rate_bps' => ['GST must be between 0 and 28%.']],
+                'VALIDATION_ERROR'
+            );
+        }
         $productReorderLevel = (int) ($request->input('reorder_level') ?? $request->input('reorderLevel') ?? 0);
-        $hsnCode = $request->input('hsn_code') ?? $request->input('hsnCode');
+        $hsnCodeRaw = $request->input('hsn_code') ?? $request->input('hsnCode');
+        $hsnCode = $hsnCodeRaw !== null ? trim((string) $hsnCodeRaw) : null;
+        if ($hsnCode !== null && $hsnCode !== '' && ! preg_match('/^\d{4,8}$/', $hsnCode)) {
+            return ApiResponse::error(
+                'HSN / SAC must contain 4 to 8 digits.',
+                422,
+                ['hsn_code' => ['HSN / SAC must contain 4 to 8 digits.']],
+                'VALIDATION_ERROR'
+            );
+        }
+
+        $categoryIdCheck = is_string($categoryId) ? trim($categoryId) : '';
+        $subcategoryIdCheck = is_string($subcategoryId) ? trim($subcategoryId) : '';
+        if ($categoryIdCheck !== '' && $subcategoryIdCheck !== '' && Schema::hasTable('product_subcategories')) {
+            $subcatRow = DB::table('product_subcategories')
+                ->where('id', $subcategoryIdCheck)
+                ->where('is_deleted', 0)
+                ->first();
+            if ($subcatRow) {
+                $parentCatId = trim((string) ($subcatRow->category_id ?? ''));
+                if ($parentCatId !== '' && $parentCatId !== $categoryIdCheck) {
+                    return ApiResponse::error(
+                        "Subcategory {$subcategoryIdCheck} belongs to category {$parentCatId}, not {$categoryIdCheck}.",
+                        422,
+                        ['subcategoryId' => ["Subcategory belongs to category {$parentCatId}."]],
+                        'CATEGORY_SUBCATEGORY_MISMATCH'
+                    );
+                }
+            }
+        }
         $attributeValues = (array) ($request->input('attribute_values') ?? $request->input('attributeValues') ?? []);
+        $hasExplicitCustom = $request->has('custom_fields') || $request->has('customFields');
+        $hasAttrCustom = isset($attributeValues['customAttributes']) && is_array($attributeValues['customAttributes']);
+        $categoryIdStr = $categoryId !== null ? trim((string) $categoryId) : '';
+        $fieldService = $this->productFieldConfigService();
+        $hasDynamicDefs = $categoryIdStr !== ''
+            && ! empty($fieldService->resolveForBusinessCategory($businessId, $categoryIdStr, true)['fields']);
+
+        if ($hasExplicitCustom || $hasDynamicDefs) {
+            $submittedCustomFields = $hasExplicitCustom
+                ? (array) ($request->input('custom_fields') ?? $request->input('customFields') ?? [])
+                : ($hasAttrCustom ? $attributeValues['customAttributes'] : []);
+            $validatedCustom = $fieldService->validateProductCustomFields(
+                businessId: $businessId,
+                categoryId: $categoryIdStr !== '' ? $categoryIdStr : null,
+                submittedValues: $submittedCustomFields,
+                existingValues: [],
+                isUpdate: false,
+            );
+            $customFieldsOut = $validatedCustom['values'];
+            $customFieldConfigVersionOut = $validatedCustom['config_version'];
+            if ($validatedCustom['has_definitions'] && ! empty($validatedCustom['values'])) {
+                $attributeValues['customAttributes'] = $validatedCustom['values'];
+            }
+        } else {
+            // Preserve legacy non-dynamic customAttributes (e.g. Construction Accessories/Cement) when no dynamic definitions apply.
+            $customFieldsOut = [];
+            $customFieldConfigVersionOut = $fieldService->getEffectiveConfigVersion(
+                $businessId,
+                'PRODUCT',
+                $categoryIdStr
+            );
+        }
         $quantitySlabs = (array) ($request->input('quantity_slabs') ?? $request->input('quantitySlabs') ?? []);
 
         $productId = 'PROD-'.strtoupper(Str::random(24));
@@ -863,6 +1013,7 @@ class ProductController extends Controller
             'categoryId' => $categoryId,
             'subcategory' => $subcategory,
             'subcategoryId' => $subcategoryId,
+            'masterProductId' => $masterProductId,
             'description' => $description,
             'productImage' => $productImage,
             'imageUrl' => $productImage,
@@ -870,6 +1021,8 @@ class ProductController extends Controller
             'reorderLevel' => $productReorderLevel,
             'hsnCode' => $hsnCode,
             'attributeValues' => $attributeValues,
+            'customFields' => $customFieldsOut,
+            'customFieldConfigVersion' => $customFieldConfigVersionOut,
             'quantitySlabs' => $quantitySlabs,
             'status' => 'ACTIVE',
             'createdAt' => $now,
@@ -903,19 +1056,63 @@ class ProductController extends Controller
             ];
         }
 
-        foreach ($inputVariants as $v) {
+        $skusSeen = [];
+        $barcodesSeen = [];
+        foreach ($inputVariants as $vIndex => $v) {
             $variantId = 'VAR-'.strtoupper(Str::random(24));
             $vName = trim((string) ($v['name'] ?? $v['variantName'] ?? $v['displayName'] ?? 'Standard'));
             $vSelling = (int) ($v['selling_price'] ?? $v['sellingPrice'] ?? 0);
             $vMrp = (int) ($v['mrp'] ?? 0);
             $vPurchase = (int) ($v['purchase_rate'] ?? $v['purchaseRate'] ?? 0);
+            if ($vSelling < 0 || $vMrp < 0 || $vPurchase < 0) {
+                return ApiResponse::error(
+                    'Variant prices must be zero or greater.',
+                    422,
+                    ["variants.{$vIndex}" => ['Variant prices must be zero or greater.']],
+                    'VALIDATION_ERROR'
+                );
+            }
+            $vRawFactor = $v['baseQuantityPerCommercialUnit'] ?? $v['salesConversionFactor'] ?? $v['sales_conversion_factor'] ?? null;
+            if ($vRawFactor !== null && (! is_numeric($vRawFactor) || (float) $vRawFactor <= 0)) {
+                return ApiResponse::error(
+                    'Conversion factor must be greater than zero.',
+                    422,
+                    ["variants.{$vIndex}" => ['Conversion factor must be greater than zero.']],
+                    'VALIDATION_ERROR'
+                );
+            }
             $vUnit = (string) ($v['base_unit_id'] ?? $v['baseUnitId'] ?? $v['unitId'] ?? '');
             if (empty($vUnit) || strtoupper($vUnit) === 'UNIT') {
                 $vUnit = $defaultBaseUnit;
             }
             $vCommUnitName = $v['commercial_unit_name'] ?? $v['commercialUnitName'] ?? $defaultCommUnitName;
-            $vBarcode = $v['barcode'] ?? null;
-            $vSku = $v['sku'] ?? 'SKU-'.strtoupper(Str::random(6));
+            $vBarcode = isset($v['barcode']) && trim((string) $v['barcode']) !== '' ? trim((string) $v['barcode']) : null;
+            if ($vBarcode !== null) {
+                $bLower = strtolower($vBarcode);
+                if (isset($barcodesSeen[$bLower])) {
+                    return ApiResponse::error(
+                        "Duplicate barcode \"{$vBarcode}\" in save payload.",
+                        422,
+                        ["variants.{$vIndex}.barcode" => ['Duplicate barcode in payload.']],
+                        'VALIDATION_ERROR'
+                    );
+                }
+                $barcodesSeen[$bLower] = true;
+            }
+            $vSkuInput = isset($v['sku']) ? trim((string) $v['sku']) : '';
+            if ($vSkuInput !== '') {
+                $sLower = strtolower($vSkuInput);
+                if (isset($skusSeen[$sLower])) {
+                    return ApiResponse::error(
+                        "Duplicate SKU \"{$vSkuInput}\" in save payload.",
+                        422,
+                        ["variants.{$vIndex}.sku" => ['Duplicate SKU in payload.']],
+                        'VALIDATION_ERROR'
+                    );
+                }
+                $skusSeen[$sLower] = true;
+            }
+            $vSku = $vSkuInput !== '' ? $vSkuInput : 'SKU-'.strtoupper(Str::random(6));
 
             $vAttrs = (array) ($v['attributeValues'] ?? $v['attribute_values'] ?? []);
             $vUnitResolved = $this->unitService->resolveVariantUnitConfig(
@@ -1017,6 +1214,10 @@ class ProductController extends Controller
         $createdPurchaseOptions = [];
         $rawPurchaseOptions = (array) ($request->input('purchaseOptions') ?? $request->input('purchase_options') ?? []);
 
+        $normalizedProductName = strtolower($name);
+        $normalizedBrandName = strtolower(preg_replace('/\s+/', ' ', trim((string) ($brand ?? ''))) ?? '');
+
+        $conflictError = null;
         DB::transaction(function () use (
             $productId,
             $businessId,
@@ -1026,8 +1227,81 @@ class ProductController extends Controller
             $variantRecords,
             $userId,
             $rawPurchaseOptions,
-            &$createdPurchaseOptions
+            $normalizedProductName,
+            $normalizedBrandName,
+            $brandId,
+            $barcodesSeen,
+            &$createdPurchaseOptions,
+            &$conflictError
         ) {
+            // Check business-scoped duplicate product (name + brand) & barcode uniqueness.
+            $existingBusinessProducts = DB::table('products')
+                ->where('business_id', $businessId)
+                ->where('is_deleted', 0)
+                ->get(['id', 'status', 'payload']);
+            foreach ($existingBusinessProducts as $existingProd) {
+                $epPayload = json_decode((string) ($existingProd->payload ?? ''), true) ?: [];
+                $epFields = is_array($epPayload['fields'] ?? null) ? $epPayload['fields'] : [];
+                $epStatus = strtoupper((string) ($epFields['status'] ?? $existingProd->status ?? 'ACTIVE'));
+                if ($epStatus === 'DELETED' || ! empty($epFields['isDeleted'])) {
+                    continue;
+                }
+                $epName = strtolower(
+                    preg_replace('/\s+/', ' ', trim((string) ($epFields['productName'] ?? $epFields['name'] ?? ''))) ?? ''
+                );
+                if ($epName !== $normalizedProductName) {
+                    continue;
+                }
+                $epBrandId = isset($epFields['brandId']) && trim((string) $epFields['brandId']) !== ''
+                    ? trim((string) $epFields['brandId'])
+                    : null;
+                $epBrand = strtolower(preg_replace('/\s+/', ' ', trim((string) ($epFields['brand'] ?? ''))) ?? '');
+                $brandMatches = ($brandId !== null && $epBrandId === $brandId)
+                    || (($brandId === null || $epBrandId === null)
+                        && $normalizedBrandName === $epBrand
+                        && ($normalizedBrandName !== '' || ($brandId === null && $epBrandId === null)));
+                if ($brandMatches) {
+                    $conflictError = ApiResponse::error(
+                        'A Product with this name and Brand already exists in this Business.',
+                        409,
+                        [
+                            'productId' => (string) ($epFields['productId'] ?? $existingProd->id),
+                            'productName' => (string) ($epFields['productName'] ?? $epFields['name'] ?? ''),
+                            'brand' => (string) ($epFields['brand'] ?? ''),
+                        ],
+                        'DUPLICATE_PRODUCT'
+                    );
+
+                    return;
+                }
+            }
+
+            if (! empty($barcodesSeen)) {
+                $existingVariantBarcodes = DB::table('product_variants')
+                    ->where('business_id', $businessId)
+                    ->where('is_deleted', 0)
+                    ->get(['payload']);
+                foreach ($existingVariantBarcodes as $evRow) {
+                    $evPayload = json_decode((string) ($evRow->payload ?? ''), true) ?: [];
+                    $evFields = is_array($evPayload['fields'] ?? null) ? $evPayload['fields'] : [];
+                    $evStatus = strtoupper((string) ($evFields['status'] ?? 'ACTIVE'));
+                    if ($evStatus === 'DELETED') {
+                        continue;
+                    }
+                    $evBarcode = strtolower(trim((string) ($evFields['barcode'] ?? '')));
+                    if ($evBarcode !== '' && isset($barcodesSeen[$evBarcode])) {
+                        $conflictError = ApiResponse::error(
+                            'This barcode already belongs to another variant.',
+                            409,
+                            ['barcode' => [(string) $evFields['barcode']]],
+                            'DUPLICATE_BARCODE'
+                        );
+
+                        return;
+                    }
+                }
+            }
+
             // 1. Insert product
             $prodRowData = [
                 'id' => $productId,
@@ -1045,7 +1319,7 @@ class ProductController extends Controller
                     'fields' => $productFields,
                 ]),
             ];
-            if (\Illuminate\Support\Facades\Schema::hasColumn('products', 'inventory_behaviour')) {
+            if (Schema::hasColumn('products', 'inventory_behaviour')) {
                 $prodRowData['inventory_behaviour'] = $productFields['inventoryBehaviour'];
                 $prodRowData['default_purchase_option_id'] = $productFields['defaultPurchaseOptionId'];
                 $prodRowData['allow_multiple_purchase_options'] = $productFields['allowMultiplePurchaseOptions'] ? 1 : 0;
@@ -1117,6 +1391,10 @@ class ProductController extends Controller
             }
         });
 
+        if ($conflictError instanceof JsonResponse) {
+            return $conflictError;
+        }
+
         Log::info("Product created: {$productId} ('{$name}') with ".count($variantRecords).' variant(s)');
 
         $productFields['variants'] = array_map(fn ($r) => $r['raw_fields'], $variantRecords);
@@ -1164,6 +1442,8 @@ class ProductController extends Controller
             'quantitySlabs' => ['nullable', 'array'],
             'variants' => ['nullable', 'array'],
             'attributeValues' => ['nullable', 'array'],
+            'custom_fields' => ['nullable', 'array'],
+            'customFields' => ['nullable', 'array'],
         ]);
 
         $payload = json_decode($prodRow->payload, true) ?: [];
@@ -1182,9 +1462,9 @@ class ProductController extends Controller
             $fields['brand'] = $request->input('brand') ?? ($fields['brand'] ?? null);
             $fields['brandId'] = $request->input('brandId') ?? ($fields['brandId'] ?? null);
         }
-        if ($request->has('category') || $request->has('categoryId')) {
+        if ($request->has('category') || $request->has('categoryId') || $request->has('category_id')) {
             $fields['category'] = $request->input('category') ?? ($fields['category'] ?? null);
-            $fields['categoryId'] = $request->input('categoryId') ?? ($fields['categoryId'] ?? null);
+            $fields['categoryId'] = $request->input('categoryId') ?? $request->input('category_id') ?? ($fields['categoryId'] ?? null);
         }
         if ($request->has('subcategoryId') || $request->has('subcategory')) {
             $fields['subcategoryId'] = $request->input('subcategoryId') ?? ($fields['subcategoryId'] ?? null);
@@ -1213,8 +1493,52 @@ class ProductController extends Controller
         if ($request->has('quantitySlabs') || $request->has('quantity_slabs')) {
             $fields['quantitySlabs'] = (array) ($request->input('quantitySlabs') ?? $request->input('quantity_slabs') ?? []);
         }
-        if ($request->has('attributeValues')) {
-            $fields['attributeValues'] = (array) $request->input('attributeValues');
+        if ($request->has('attributeValues') || $request->has('attribute_values')) {
+            $fields['attributeValues'] = (array) ($request->input('attributeValues') ?? $request->input('attribute_values') ?? []);
+        }
+        $hasExplicitCustom = $request->has('custom_fields') || $request->has('customFields');
+        $hasAttrInput = ($request->has('attributeValues') || $request->has('attribute_values'))
+            && isset($fields['attributeValues']['customAttributes'])
+            && is_array($fields['attributeValues']['customAttributes']);
+        $hasCategoryInput = $request->has('category_id') || $request->has('categoryId');
+
+        $effectiveBusinessId = (string) $prodRow->business_id;
+        $effectiveCategoryId = trim((string) ($fields['categoryId'] ?? ''));
+        $existingDynamicCustom = is_array($fields['customFields'] ?? null)
+            ? $fields['customFields']
+            : [];
+        $fieldService = $this->productFieldConfigService();
+        $hasDynamicDefs = $effectiveCategoryId !== ''
+            && ! empty($fieldService->resolveForBusinessCategory($effectiveBusinessId, $effectiveCategoryId, true)['fields']);
+
+        $shouldValidateDynamic = $hasExplicitCustom
+            || (($hasAttrInput || $hasCategoryInput) && ($hasDynamicDefs || ! empty($existingDynamicCustom)));
+
+        if ($shouldValidateDynamic) {
+            $existingCustom = ! empty($existingDynamicCustom)
+                ? $existingDynamicCustom
+                : ($hasDynamicDefs && is_array($fields['attributeValues']['customAttributes'] ?? null)
+                    ? $fields['attributeValues']['customAttributes']
+                    : []);
+            $submittedCustom = $hasExplicitCustom
+                ? (array) ($request->input('custom_fields') ?? $request->input('customFields') ?? [])
+                : ($hasAttrInput && $hasDynamicDefs
+                    ? $fields['attributeValues']['customAttributes']
+                    : $existingCustom);
+            $validatedCustom = $fieldService->validateProductCustomFields(
+                businessId: $effectiveBusinessId,
+                categoryId: $effectiveCategoryId !== '' ? $effectiveCategoryId : null,
+                submittedValues: $submittedCustom,
+                existingValues: $existingCustom,
+                isUpdate: true,
+            );
+            $fields['customFields'] = $validatedCustom['values'];
+            $fields['customFieldConfigVersion'] = $validatedCustom['config_version'];
+            if ($validatedCustom['has_definitions']) {
+                $attrMap = is_array($fields['attributeValues'] ?? null) ? $fields['attributeValues'] : [];
+                $attrMap['customAttributes'] = $validatedCustom['values'];
+                $fields['attributeValues'] = $attrMap;
+            }
         }
         foreach ([
             'baseUnitId' => ['baseUnitId', 'base_unit_id'],
@@ -1263,7 +1587,7 @@ class ProductController extends Controller
                 'updated_at' => $now,
                 'payload' => json_encode($payload),
             ];
-            if (\Illuminate\Support\Facades\Schema::hasColumn('products', 'inventory_behaviour')) {
+            if (Schema::hasColumn('products', 'inventory_behaviour')) {
                 $prodUpdate['inventory_behaviour'] = $fields['inventoryBehaviour'];
                 $prodUpdate['default_purchase_option_id'] = $fields['defaultPurchaseOptionId'] ?? null;
                 $prodUpdate['allow_multiple_purchase_options'] = ! empty($fields['allowMultiplePurchaseOptions'] ?? true) ? 1 : 0;
@@ -1295,10 +1619,10 @@ class ProductController extends Controller
                             $sub->where('payload->fields->productId', $id)
                                 ->orWhere('id', 'like', "%{$id}%");
                         });
-                        if (!empty($businessId)) {
+                        if (! empty($businessId)) {
                             $q->where(function ($bSub) use ($businessId) {
                                 $bSub->where('business_id', $businessId)
-                                     ->orWhereNull('business_id');
+                                    ->orWhereNull('business_id');
                             });
                         }
                     })
@@ -1308,7 +1632,7 @@ class ProductController extends Controller
                 $processedVariantIds = [];
 
                 foreach ($inputVariants as $idx => $v) {
-                    if (!is_array($v)) {
+                    if (! is_array($v)) {
                         continue;
                     }
                     $vId = $v['variantId'] ?? $v['id'] ?? null;
@@ -1330,9 +1654,9 @@ class ProductController extends Controller
                         }
 
                         if (array_key_exists('barcode', $v)) {
-                            $vFields['barcode'] = !empty($v['barcode']) ? $v['barcode'] : null;
+                            $vFields['barcode'] = ! empty($v['barcode']) ? $v['barcode'] : null;
                         }
-                        if (!empty($v['sku'])) {
+                        if (! empty($v['sku'])) {
                             $vFields['sku'] = $v['sku'];
                         }
                         if (isset($v['baseUnitId']) || isset($v['unitId']) || isset($v['base_unit_id'])) {
@@ -1455,7 +1779,7 @@ class ProductController extends Controller
                                 $vAttrs['colourFamily'] ?? null,
                                 isset($v['packSize']) || isset($vAttrs['packSize']) ? (($v['packSize'] ?? $vAttrs['packSize']).' '.($v['packUnitId'] ?? '')) : null,
                             ]);
-                            $vName = !empty($parts) ? implode(' - ', $parts) : ('Variant ' . ($idx + 1));
+                            $vName = ! empty($parts) ? implode(' - ', $parts) : ('Variant '.($idx + 1));
                         }
 
                         $vSelling = (int) ($v['selling_price'] ?? $v['sellingPrice'] ?? ($fields['sellingPrice'] ?? 0));
@@ -1464,7 +1788,7 @@ class ProductController extends Controller
                         $vUnit = (string) ($v['base_unit_id'] ?? $v['baseUnitId'] ?? $v['unitId'] ?? ($fields['baseUnitId'] ?? 'UNIT'));
                         $vCommUnitName = $v['commercial_unit_name'] ?? $v['commercialUnitName'] ?? null;
                         $vBarcode = $v['barcode'] ?? null;
-                        $vSku = !empty($v['sku']) ? $v['sku'] : ('SKU-'.strtoupper(Str::random(6)));
+                        $vSku = ! empty($v['sku']) ? $v['sku'] : ('SKU-'.strtoupper(Str::random(6)));
                         $vGst = isset($v['defaultGstRateBps']) ? (int) $v['defaultGstRateBps'] : ($fields['defaultGstRateBps'] ?? 0);
                         $vSlabs = $v['quantitySlabs'] ?? $v['quantity_slabs'] ?? ($fields['quantitySlabs'] ?? []);
 
@@ -1537,7 +1861,7 @@ class ProductController extends Controller
 
                 // Soft-delete removed variants
                 foreach ($existingVariants as $oldId => $oldRow) {
-                    if (!in_array($oldId, $processedVariantIds, true)) {
+                    if (! in_array($oldId, $processedVariantIds, true)) {
                         DB::table('product_variants')->where('id', $oldId)->update([
                             'is_deleted' => 1,
                             'status' => 'INACTIVE',
@@ -1572,10 +1896,10 @@ class ProductController extends Controller
                     $sub->where('payload->fields->productId', $id)
                         ->orWhere('id', 'like', "%{$id}%");
                 });
-                if (!empty($businessId)) {
+                if (! empty($businessId)) {
                     $q->where(function ($bSub) use ($businessId) {
                         $bSub->where('business_id', $businessId)
-                             ->orWhereNull('business_id');
+                            ->orWhereNull('business_id');
                     });
                 }
             })
@@ -1586,7 +1910,7 @@ class ProductController extends Controller
             $vPayload = json_decode($vRow->payload, true) ?: [];
             $vFields = $vPayload['fields'] ?? [];
             $vAttrs = $vFields['attributeValues'] ?? [];
-            $vAttrsMap = !empty($vAttrs) ? (array) $vAttrs : [];
+            $vAttrsMap = ! empty($vAttrs) ? (array) $vAttrs : [];
 
             $vUnit = (string) ($vFields['baseUnitId'] ?? $vFields['unitId'] ?? $fields['baseUnitId'] ?? 'UNIT');
             $vCommUnitName = $vFields['commercialUnitName'] ?? null;
@@ -1622,7 +1946,7 @@ class ProductController extends Controller
                 'status' => (string) ($vFields['status'] ?? 'ACTIVE'),
                 'isActive' => (($vFields['status'] ?? 'ACTIVE') === 'ACTIVE'),
                 'quantitySlabs' => $vFields['quantitySlabs'] ?? $vFields['quantity_slabs'] ?? ($fields['quantitySlabs'] ?? []),
-                'attributeValues' => !empty($vAttrsMap) ? $vAttrsMap : (object) [],
+                'attributeValues' => ! empty($vAttrsMap) ? $vAttrsMap : (object) [],
             ];
         }
         $fields['variants'] = $assembledVariants;
@@ -1683,6 +2007,11 @@ class ProductController extends Controller
      */
     public function removeFromOutlet(Request $request, string $outletId): JsonResponse
     {
+        $user = $request->user();
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
+
         $productIds = (array) ($request->input('productIds') ?? $request->input('product_ids') ?? [$request->input('productId')]);
         $productIds = array_values(array_filter($productIds));
 
@@ -1690,17 +2019,28 @@ class ProductController extends Controller
             return ApiResponse::error('No product IDs provided.', 422);
         }
 
+        $outletRow = DB::table('outlets')->where('id', $outletId)->where('is_deleted', 0)->first();
+        if (! $outletRow) {
+            return ApiResponse::error('Outlet not found.', 404);
+        }
+
+        $requestedBusinessId = $request->input('business_id') ?? $request->input('businessId') ?? $request->header('X-Business-Id');
+        if ($requestedBusinessId && (string) $requestedBusinessId !== (string) $outletRow->business_id) {
+            return ApiResponse::error('Outlet does not belong to the specified business.', 403, null, 'FORBIDDEN');
+        }
+
+        $businessId = (string) $outletRow->business_id;
+        if (! $user->canAccessBusiness($businessId)) {
+            return ApiResponse::error('Unauthorized access to this outlet.', 403, null, 'FORBIDDEN');
+        }
+
         $nowDb = now();
-        $businessId = $request->input('business_id') ?? $request->input('businessId') ?? $request->header('X-Business-Id');
 
         $count = DB::transaction(function () use ($outletId, $productIds, $businessId, $nowDb) {
             $query = DB::table('outlet_products')
                 ->where('outlet_id', $outletId)
+                ->where('business_id', $businessId)
                 ->whereIn('payload->fields->productId', $productIds);
-
-            if ($businessId) {
-                $query->where('business_id', $businessId);
-            }
 
             $rows = $query->get();
             $updated = 0;
@@ -1736,23 +2076,40 @@ class ProductController extends Controller
     public function assignToOutlet(Request $request, string $outletId): JsonResponse
     {
         $user = $request->user();
-        $userId = $user ? (string) $user->id : (string) ($request->header('X-User-Id') ?? 'USR-OWNER-001');
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
+        $userId = (string) $user->id;
 
         $productIds = (array) ($request->input('productIds') ?? $request->input('product_ids') ?? [$request->input('productId')]);
-        $productIds = array_values(array_filter($productIds));
+        $productIds = array_values(array_unique(array_filter($productIds)));
 
         if (empty($productIds)) {
             return ApiResponse::error('No product IDs provided.', 422);
         }
 
-        $businessId = $request->input('business_id') ?? $request->input('businessId') ?? $request->header('X-Business-Id');
-        if (! $businessId) {
-            $firstOutlet = DB::table('outlets')->where('id', $outletId)->first();
-            $businessId = $firstOutlet ? $firstOutlet->business_id : null;
+        $outletRow = DB::table('outlets')->where('id', $outletId)->where('is_deleted', 0)->first();
+        if (! $outletRow) {
+            return ApiResponse::error('Outlet not found.', 404);
         }
 
-        if (! $businessId) {
-            return ApiResponse::error('Business ID is required.', 422);
+        $requestedBusinessId = $request->input('business_id') ?? $request->input('businessId') ?? $request->header('X-Business-Id');
+        if ($requestedBusinessId && (string) $requestedBusinessId !== (string) $outletRow->business_id) {
+            return ApiResponse::error('Outlet does not belong to the specified business.', 403, null, 'FORBIDDEN');
+        }
+
+        $businessId = (string) $outletRow->business_id;
+        if (! $user->canAccessBusiness($businessId)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+        }
+
+        $ownedProductCount = DB::table('products')
+            ->where('business_id', $businessId)
+            ->where('is_deleted', 0)
+            ->whereIn('id', $productIds)
+            ->count();
+        if ($ownedProductCount !== count($productIds)) {
+            return ApiResponse::error('One or more products do not belong to this business.', 403, null, 'FORBIDDEN');
         }
 
         $nowDb = now();
@@ -1917,40 +2274,96 @@ class ProductController extends Controller
      */
     public function masters(Request $request): JsonResponse
     {
-        $businessId = $request->query('business_id') ?? $request->query('businessId') ?? $request->header('X-Business-Id');
-
-        // Brands
-        $brandRows = DB::table('brands')
-            ->where('is_deleted', 0)
-            ->get();
-        $brands = [];
-        foreach ($brandRows as $bRow) {
-            $p = json_decode($bRow->payload, true) ?: [];
-            $f = $p['fields'] ?? [];
-            $bBusId = $f['businessId'] ?? $bRow->business_id;
-            if ($bBusId && $businessId && $bBusId !== $businessId) {
-                continue;
-            }
-            $brands[] = [
-                'id' => (string) ($f['brandId'] ?? $bRow->id),
-                'name' => (string) ($f['name'] ?? $bRow->id),
-                'status' => $f['status'] ?? 'ACTIVE',
-            ];
+        $context = app(ProductMasterContextResolver::class)->resolve($request);
+        if ($context instanceof JsonResponse) {
+            return $context;
         }
+
+        $businessId = $context['businessId'];
+        $businessTypeIds = app(BusinessCatalogueIdentifierCompatibility::class)
+            ->businessTypeIds($context['businessTypeId']);
 
         // Categories
         $catRows = DB::table('product_categories')
             ->where('is_deleted', 0)
             ->get();
         $categories = [];
+        $categoryTypeMappings = DB::table('business_type_category')->get(['category_id', 'business_type_id']);
+        $mappedCategoryIds = [];
+        $eligibleCategoryIds = [];
+        foreach ($categoryTypeMappings as $mapping) {
+            $categoryId = (string) $mapping->category_id;
+            $mappedCategoryIds[$categoryId] = true;
+            if (in_array((string) $mapping->business_type_id, $businessTypeIds, true)) {
+                $eligibleCategoryIds[$categoryId] = true;
+            }
+        }
+        $visibleCategoryIds = [];
         foreach ($catRows as $cRow) {
+            $categoryId = (string) $cRow->id;
+            $categoryBusinessId = (string) ($cRow->business_id ?? '');
+            if (
+                ($categoryBusinessId !== '' && $categoryBusinessId !== $businessId)
+                || (isset($mappedCategoryIds[$categoryId]) && ! isset($eligibleCategoryIds[$categoryId]))
+            ) {
+                continue;
+            }
+
+            $visibleCategoryIds[$categoryId] = true;
             $p = json_decode($cRow->payload, true) ?: [];
             $f = $p['fields'] ?? [];
             $categories[] = [
-                'id' => (string) ($f['categoryId'] ?? $cRow->id),
-                'name' => (string) ($f['name'] ?? $cRow->id),
+                'id' => $categoryId,
+                'name' => (string) ($cRow->name ?? $f['name'] ?? $categoryId),
                 'code' => $f['code'] ?? null,
                 'status' => $f['status'] ?? 'ACTIVE',
+            ];
+        }
+
+        // Brands
+        $brandTypeMappings = DB::table('brand_business_type')->get(['brand_id', 'business_type_id']);
+        $brandCategoryMappings = DB::table('brand_category')->get(['brand_id', 'category_id']);
+        $brandTypeIds = [];
+        $mappedBrandIds = [];
+        foreach ($brandTypeMappings as $mapping) {
+            $brandId = (string) $mapping->brand_id;
+            $mappedBrandIds[$brandId] = true;
+            if (in_array((string) $mapping->business_type_id, $businessTypeIds, true)) {
+                $brandTypeIds[$brandId] = true;
+            }
+        }
+        foreach ($brandCategoryMappings as $mapping) {
+            $mappedBrandIds[(string) $mapping->brand_id] = true;
+        }
+
+        $brandRows = DB::table('brands')
+            ->where('is_deleted', 0)
+            ->get();
+        $brands = [];
+        foreach ($brandRows as $brandRow) {
+            $brandBusinessId = (string) ($brandRow->business_id ?? '');
+            if ($brandBusinessId !== '' && $brandBusinessId !== $businessId) {
+                continue;
+            }
+
+            $brandId = (string) $brandRow->id;
+            $matchesCategory = false;
+            foreach ($brandCategoryMappings as $mapping) {
+                if ((string) $mapping->brand_id === $brandId && isset($visibleCategoryIds[(string) $mapping->category_id])) {
+                    $matchesCategory = true;
+                    break;
+                }
+            }
+            if (isset($mappedBrandIds[$brandId]) && ! isset($brandTypeIds[$brandId]) && ! $matchesCategory) {
+                continue;
+            }
+
+            $p = json_decode($brandRow->payload, true) ?: [];
+            $f = $p['fields'] ?? [];
+            $brands[] = [
+                'id' => $brandId,
+                'name' => (string) ($brandRow->name ?? $f['name'] ?? $brandId),
+                'status' => $brandRow->status ?? $f['status'] ?? 'ACTIVE',
             ];
         }
 
@@ -1960,12 +2373,17 @@ class ProductController extends Controller
             ->get();
         $subcategories = [];
         foreach ($subcatRows as $scRow) {
+            $categoryId = (string) ($scRow->category_id ?? '');
+            if ($categoryId === '' || ! isset($visibleCategoryIds[$categoryId])) {
+                continue;
+            }
+
             $p = json_decode($scRow->payload, true) ?: [];
             $f = $p['fields'] ?? [];
             $subcategories[] = [
-                'id' => (string) ($f['subcategoryId'] ?? $scRow->id),
-                'categoryId' => (string) ($f['categoryId'] ?? ''),
-                'name' => (string) ($f['name'] ?? $scRow->id),
+                'id' => (string) $scRow->id,
+                'categoryId' => $categoryId,
+                'name' => (string) ($scRow->name ?? $f['name'] ?? $scRow->id),
                 'status' => $f['status'] ?? 'ACTIVE',
             ];
         }
@@ -2134,10 +2552,26 @@ class ProductController extends Controller
         $isAdmin = $user && $user->isAdmin();
         $scopeType = $isAdmin ? 'SYSTEM' : 'BUSINESS';
         if (! $isAdmin) {
-            $businessId = $businessId ?? ($user ? $user->defaultBusinessId() : null);
-            if (! $businessId || ($user && ! $user->canAccessBusiness($businessId))) {
+            if (($businessId === null || $businessId === '') && $user) {
+                $accessibleIds = $user->accessibleBusinessIds();
+                if (count($accessibleIds) === 1) {
+                    $businessId = $accessibleIds[0];
+                } elseif (count($accessibleIds) > 1) {
+                    return ApiResponse::error(
+                        'Multiple businesses are accessible for your account; specify business_id explicitly.',
+                        422,
+                        null,
+                        'BUSINESS_CONTEXT_REQUIRED'
+                    );
+                }
+            }
+
+            if (! $businessId || ($user && ! $user->canAccessBusiness((string) $businessId))) {
                 return ApiResponse::error('A valid business context is required to create a master item.', 403, null, 'FORBIDDEN');
             }
+
+            app(SubscriptionLimitEnforcer::class)
+                ->ensureActiveSubscription((string) $businessId);
         }
 
         $now = now();
@@ -2161,7 +2595,7 @@ class ProductController extends Controller
                     'createdAt' => $isoNow,
                     'updatedAt' => $isoNow,
                 ];
-                DB::table('brands')->insert([
+                $brandRow = [
                     'id' => $id,
                     'document_path' => "brands/$id",
                     'business_id' => $businessId,
@@ -2174,7 +2608,11 @@ class ProductController extends Controller
                         '_documentPath' => "brands/$id",
                         'fields' => $fields,
                     ]),
-                ]);
+                ];
+                if (Schema::hasColumn('brands', 'name')) {
+                    $brandRow['name'] = $name;
+                }
+                DB::table('brands')->insert($brandRow);
 
                 return ApiResponse::success([
                     'id' => $id,
@@ -2195,7 +2633,7 @@ class ProductController extends Controller
                     'createdAt' => $isoNow,
                     'updatedAt' => $isoNow,
                 ];
-                DB::table('product_categories')->insert([
+                $catRow = [
                     'id' => $id,
                     'document_path' => "product_categories/$id",
                     'business_id' => $businessId,
@@ -2208,7 +2646,11 @@ class ProductController extends Controller
                         '_documentPath' => "product_categories/$id",
                         'fields' => $fields,
                     ]),
-                ]);
+                ];
+                if (Schema::hasColumn('product_categories', 'name')) {
+                    $catRow['name'] = $name;
+                }
+                DB::table('product_categories')->insert($catRow);
 
                 return ApiResponse::success([
                     'id' => $id,
@@ -2233,7 +2675,7 @@ class ProductController extends Controller
                     'createdAt' => $isoNow,
                     'updatedAt' => $isoNow,
                 ];
-                DB::table('product_subcategories')->insert([
+                $subcatRow = [
                     'id' => $id,
                     'document_path' => "product_subcategories/$id",
                     'business_id' => $businessId,
@@ -2246,7 +2688,14 @@ class ProductController extends Controller
                         '_documentPath' => "product_subcategories/$id",
                         'fields' => $fields,
                     ]),
-                ]);
+                ];
+                if (Schema::hasColumn('product_subcategories', 'name')) {
+                    $subcatRow['name'] = $name;
+                }
+                if (Schema::hasColumn('product_subcategories', 'category_id')) {
+                    $subcatRow['category_id'] = $categoryId;
+                }
+                DB::table('product_subcategories')->insert($subcatRow);
 
                 // Also create default template entry in subcategory_attribute_templates so template is ready!
                 $templateId = 'TMPL_'.$id;
@@ -2332,9 +2781,17 @@ class ProductController extends Controller
     public function stockHistory(Request $request, string $id): JsonResponse
     {
         $user = $request->user();
-        $businessId = $request->query('business_id') ?? $request->header('X-Business-Id') ?? $user->defaultBusinessId();
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
 
-        if ($businessId && ! $user->canAccessBusiness($businessId)) {
+        $prodRow = DB::table('products')->where('id', $id)->where('is_deleted', 0)->first();
+        if (! $prodRow) {
+            return ApiResponse::error('Product not found.', 404);
+        }
+
+        $businessId = $request->query('business_id') ?? $request->header('X-Business-Id') ?? (string) $prodRow->business_id;
+        if (! $businessId || ! $user->canAccessBusiness((string) $businessId) || (string) $prodRow->business_id !== (string) $businessId) {
             return ApiResponse::error('Unauthorized access to product stock history.', 403, null, 'FORBIDDEN');
         }
 
@@ -2430,9 +2887,14 @@ class ProductController extends Controller
         $request->merge($payload);
     }
 
-    private function stockService(): \App\Services\InventoryStockService
+    private function stockService(): InventoryStockService
     {
-        return new \App\Services\InventoryStockService($this->unitService);
+        return new InventoryStockService($this->unitService);
+    }
+
+    private function productFieldConfigService(): ProductFieldConfigService
+    {
+        return app(ProductFieldConfigService::class);
     }
 
     /**
@@ -2450,7 +2912,7 @@ class ProductController extends Controller
         \DateTimeInterface|string $now,
         string $nowIso
     ): array {
-        if (! \Illuminate\Support\Facades\Schema::hasTable('product_purchase_options')) {
+        if (! Schema::hasTable('product_purchase_options')) {
             return [];
         }
 
@@ -2470,9 +2932,9 @@ class ProductController extends Controller
             }
             $optId = trim((string) ($opt['purchaseOptionId'] ?? $opt['id'] ?? ''));
             if ($optId === '') {
-                $optId = 'POPT-'.strtoupper(\Illuminate\Support\Str::random(20));
+                $optId = 'POPT-'.strtoupper(Str::random(20));
             }
-            $optionName = trim((string) ($opt['optionName'] ?? $opt['name'] ?? ("Option ".($idx + 1))));
+            $optionName = trim((string) ($opt['optionName'] ?? $opt['name'] ?? ('Option '.($idx + 1))));
             $optionType = strtoupper(trim((string) ($opt['optionType'] ?? 'PURCHASE')));
             if (! in_array($optionType, ['PURCHASE', 'SALE', 'BOTH'], true)) {
                 $optionType = 'PURCHASE';

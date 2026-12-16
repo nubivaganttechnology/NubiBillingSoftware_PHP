@@ -744,6 +744,19 @@ class ReportController extends Controller
             $cogsPaise += (int) (($raw > 100000 || isset($fields['grandTotal'])) ? $raw : ($raw * 100));
         }
 
+        // Perpetual Inventory COGS (Sum of line-level effective base unit cost * base quantity)
+        $perpetualCogsPaise = 0;
+        if (\Illuminate\Support\Facades\Schema::hasColumn('invoice_items', 'effective_base_unit_cost')) {
+            $perpetualCogsPaise = (int) DB::table('invoice_items')
+                ->join('invoices', 'invoices.id', '=', 'invoice_items.invoice_id')
+                ->where('invoices.business_id', $businessId)
+                ->where('invoices.is_deleted', 0)
+                ->whereBetween('invoices.created_at', [$startDt, $endDt])
+                ->whereNotNull('invoice_items.effective_base_unit_cost')
+                ->where('invoice_items.effective_base_unit_cost', '>', 0)
+                ->sum(DB::raw('invoice_items.effective_base_unit_cost * invoice_items.base_quantity'));
+        }
+
         // Operating Expenses
         $expenses = DB::table('expenses')
             ->where('business_id', $businessId)
@@ -809,6 +822,10 @@ class ReportController extends Controller
             'netPurchasesRupees' => round($netCogsPaise / 100, 2),
             'costOfGoodsSoldPaise' => $netCogsPaise,
             'costOfGoodsSoldRupees' => round($netCogsPaise / 100, 2),
+            'perpetualCogsPaise' => $perpetualCogsPaise,
+            'perpetualCogsRupees' => round($perpetualCogsPaise / 100, 2),
+            'perpetualGrossProfitPaise' => max(0, $netSalesPaise - $perpetualCogsPaise),
+            'perpetualGrossProfitRupees' => round(max(0, $netSalesPaise - $perpetualCogsPaise) / 100, 2),
             'grossProfitPaise' => $grossProfitPaise,
             'grossProfitRupees' => round($grossProfitPaise / 100, 2),
             'operatingExpensesPaise' => $expensesPaise,

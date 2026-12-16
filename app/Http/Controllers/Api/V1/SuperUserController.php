@@ -7,23 +7,29 @@ use App\Http\Responses\ApiResponse;
 use App\Jobs\SendFcmNotificationJob;
 use App\Models\User;
 use App\Services\FcmService;
+use App\Services\MasterDataAuditService;
 use Carbon\Carbon;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
-use Illuminate\Database\Schema\Blueprint;
 
 class SuperUserController extends Controller
 {
     /**
-     * List owner accounts and their KYC review state for the control center.
+     * List owner and staff accounts with their KYC review state, business linkage,
+     * and creator attribution for the control center.
      */
     public function owners(Request $request): JsonResponse
     {
         $status = strtoupper((string) $request->query('status', 'ALL'));
+        $accountType = strtoupper((string) $request->query('account_type', 'ALL'));
         $search = strtolower(trim((string) $request->query('search', '')));
         $limit = min(max((int) $request->query('limit', 100), 1), 200);
+
+        $context = $this->loadAccountContext();
 
         $query = User::query()
             ->with(['documents' => fn ($documents) => $documents->orderBy('type')])
@@ -40,27 +46,158 @@ class SuperUserController extends Controller
             $query->whereRaw('UPPER(status) != ?', ['ACTIVE']);
         }
 
+        if ($accountType === 'OWNERS') {
+            $query->whereRaw('UPPER(role) != ?', ['STAFF']);
+        } elseif ($accountType === 'STAFF') {
+            $query->whereRaw('UPPER(role) = ?', ['STAFF']);
+        } elseif ($accountType === 'NON_OWNER_CREATED') {
+            $query->whereRaw('UPPER(role) = ?', ['STAFF']);
+        }
+
         if ($search !== '') {
             $like = "%{$search}%";
-            $query->where(function ($owners) use ($like): void {
+            $matchingStaffUids = $this->findStaffUidsMatchingSearch($search, $context);
+            $query->where(function ($owners) use ($like, $matchingStaffUids): void {
                 $owners
                     ->whereRaw('LOWER(name) LIKE ?', [$like])
                     ->orWhereRaw('LOWER(email) LIKE ?', [$like])
                     ->orWhere('phone', 'like', $like);
+                if ($matchingStaffUids !== []) {
+                    $owners->orWhereIn('id', $matchingStaffUids);
+                }
             });
         }
 
         $owners = $query
             ->orderByDesc('created_at')
-            ->limit($limit)
+            ->limit($accountType === 'NON_OWNER_CREATED' ? 200 : $limit)
             ->get();
 
-        return ApiResponse::success([
-            'owners' => $owners->map(fn (User $owner): array => [
+        $lookupIds = [];
+        foreach ($owners as $account) {
+            if (! empty($account->created_by)) {
+                $lookupIds[] = (string) $account->created_by;
+            }
+            $emp = $context['employeesByUid'][(string) $account->id] ?? null;
+            if ($emp !== null) {
+                if (! empty($emp['ownerUid'])) {
+                    $lookupIds[] = (string) $emp['ownerUid'];
+                }
+                if (! empty($emp['createdByUid'])) {
+                    $lookupIds[] = (string) $emp['createdByUid'];
+                }
+            }
+            if (! empty($account->business_id) && isset($context['businessesByKey'][(string) $account->business_id]['ownerUid'])) {
+                $lookupIds[] = (string) $context['businessesByKey'][(string) $account->business_id]['ownerUid'];
+            }
+        }
+
+        $usersById = $owners->keyBy(fn (User $u): string => (string) $u->id)->all();
+        $missingUserIds = array_values(array_diff(array_unique(array_filter($lookupIds)), array_keys($usersById)));
+        if ($missingUserIds !== []) {
+            foreach (User::withTrashed()->whereIn('id', $missingUserIds)->get() as $referencedUser) {
+                $usersById[(string) $referencedUser->id] = $referencedUser;
+            }
+        }
+
+        $mapped = $owners->map(function (User $owner) use ($context, $usersById): array {
+            $roleUpper = strtoupper((string) ($owner->role ?? 'USER'));
+            $isStaff = $roleUpper === 'STAFF';
+            $emp = $context['employeesByUid'][(string) $owner->id] ?? null;
+
+            $ownerId = null;
+            $businessNames = [];
+            $primaryBusinessId = $owner->business_id ? (string) $owner->business_id : null;
+            $staffRoles = [];
+
+            if ($isStaff) {
+                $ownerId = (string) ($emp['ownerUid'] ?? '');
+                $empBusinessIds = $emp['businessIds'] ?? [];
+                if ($primaryBusinessId !== null && ! in_array($primaryBusinessId, $empBusinessIds, true)) {
+                    $empBusinessIds[] = $primaryBusinessId;
+                }
+                foreach ($empBusinessIds as $bId) {
+                    $biz = $context['businessesByKey'][(string) $bId] ?? null;
+                    if ($biz !== null) {
+                        $primaryBusinessId ??= $biz['id'];
+                        if ($biz['name'] !== '' && ! in_array($biz['name'], $businessNames, true)) {
+                            $businessNames[] = $biz['name'];
+                        }
+                        if ($ownerId === '' && $biz['ownerUid'] !== '') {
+                            $ownerId = $biz['ownerUid'];
+                        }
+                    }
+                }
+                foreach ($emp['roleIds'] ?? [] as $roleId) {
+                    $label = $context['rolesById'][$roleId] ?? $this->humanizeRoleId($roleId);
+                    if ($label !== '' && ! in_array($label, $staffRoles, true)) {
+                        $staffRoles[] = $label;
+                    }
+                }
+                if ($staffRoles === []) {
+                    $staffRoles[] = 'Staff';
+                }
+            } else {
+                $ownerId = (string) $owner->id;
+                foreach ($context['businessesByOwner'][$ownerId] ?? [] as $biz) {
+                    $primaryBusinessId ??= $biz['id'];
+                    if ($biz['name'] !== '' && ! in_array($biz['name'], $businessNames, true)) {
+                        $businessNames[] = $biz['name'];
+                    }
+                }
+                if ($businessNames === [] && $primaryBusinessId !== null && isset($context['businessesByKey'][$primaryBusinessId])) {
+                    $bizName = $context['businessesByKey'][$primaryBusinessId]['name'];
+                    if ($bizName !== '') {
+                        $businessNames[] = $bizName;
+                    }
+                }
+            }
+
+            $ownerUser = ($ownerId !== null && $ownerId !== '') ? ($usersById[$ownerId] ?? null) : null;
+            $creatorId = ! empty($owner->created_by)
+                ? (string) $owner->created_by
+                : (! empty($emp['createdByUid']) ? (string) $emp['createdByUid'] : null);
+            $creatorUser = $creatorId !== null ? ($usersById[$creatorId] ?? null) : null;
+            $createdByName = $creatorUser?->name ?? ($emp['createdByName'] ?? null);
+            $createdByEmail = $creatorUser?->email ?? ($emp['createdByEmail'] ?? null);
+
+            $createdByOwner = null;
+            $createdByRole = null;
+            if ($isStaff) {
+                if ($creatorId !== null && $creatorId !== '') {
+                    $createdByOwner = ($ownerId !== null && $ownerId !== '' && $creatorId === $ownerId);
+                    $createdByRole = $createdByOwner
+                        ? 'OWNER'
+                        : ($creatorUser ? strtoupper((string) $creatorUser->role) : ($emp['createdByRole'] ?? 'UNKNOWN'));
+                }
+            } elseif ($creatorId !== null && $creatorId !== '') {
+                $createdByOwner = ($creatorId === (string) $owner->id);
+                $createdByRole = $creatorUser ? strtoupper((string) $creatorUser->role) : 'UNKNOWN';
+            } else {
+                $createdByRole = 'SELF';
+            }
+
+            return [
                 'id' => (string) $owner->id,
                 'name' => $owner->name,
                 'email' => $owner->email,
                 'phone' => $owner->phone,
+                'role' => $roleUpper,
+                'isStaff' => $isStaff,
+                'employeeId' => $emp['employeeId'] ?? null,
+                'staffRoles' => $staffRoles,
+                'staffRoleLabel' => $isStaff ? implode(', ', $staffRoles) : null,
+                'ownerId' => ($ownerId !== null && $ownerId !== '') ? $ownerId : null,
+                'ownerName' => $ownerUser?->name,
+                'ownerEmail' => $ownerUser?->email,
+                'businessId' => $primaryBusinessId,
+                'businessName' => $businessNames !== [] ? implode(', ', $businessNames) : null,
+                'businessNames' => $businessNames,
+                'createdBy' => $creatorId,
+                'createdByName' => $createdByName,
+                'createdByEmail' => $createdByEmail,
+                'createdByRole' => $createdByRole,
+                'createdByOwner' => $createdByOwner,
                 'status' => strtoupper((string) $owner->status),
                 'isActive' => $owner->isActive(),
                 'isEmailVerified' => $owner->email_verified_at !== null,
@@ -76,9 +213,173 @@ class SuperUserController extends Controller
                     'reviewedAt' => $document->reviewed_at?->toIso8601String(),
                     'hasFile' => $document->file_path !== null,
                 ])->values()->all(),
-            ])->values()->all(),
-            'total' => $owners->count(),
+            ];
+        });
+
+        if ($accountType === 'NON_OWNER_CREATED') {
+            $mapped = $mapped->filter(fn (array $item): bool => $item['createdByOwner'] === false)->take($limit);
+        }
+
+        $result = $mapped->values()->all();
+
+        return ApiResponse::success([
+            'owners' => $result,
+            'total' => count($result),
         ], 'Owner accounts retrieved.');
+    }
+
+    /**
+     * Load businesses, roles, and employee mappings once for account attribution.
+     *
+     * @return array{
+     *     businessesByKey: array<string, array{id: string, name: string, ownerUid: string}>,
+     *     businessesByOwner: array<string, list<array{id: string, name: string, ownerUid: string}>>,
+     *     rolesById: array<string, string>,
+     *     employeesByUid: array<string, array{employeeId: string, ownerUid: string, businessIds: list<string>, roleIds: list<string>, createdByUid: ?string, createdByName: ?string, createdByEmail: ?string, createdByRole: ?string}>
+     * }
+     */
+    private function loadAccountContext(): array
+    {
+        $businessesByKey = [];
+        $businessesByOwner = [];
+
+        if (Schema::hasTable('businesses')) {
+            foreach (DB::table('businesses')->where('is_deleted', 0)->get() as $row) {
+                $payload = json_decode((string) ($row->payload ?? ''), true) ?: [];
+                $rawFields = $payload['fields'] ?? $payload;
+                $fields = class_exists(SyncController::class)
+                    ? SyncController::decodeFields($rawFields)
+                    : $rawFields;
+
+                $bizId = (string) ($fields['businessId'] ?? $row->business_id ?? $row->id);
+                $bizName = trim((string) ($fields['businessName'] ?? $fields['name'] ?? $row->name ?? ''));
+                $ownerUid = (string) ($fields['ownerUid'] ?? $row->owner_uid ?? '');
+                $entry = ['id' => $bizId, 'name' => $bizName, 'ownerUid' => $ownerUid];
+
+                foreach (array_unique(array_filter([$bizId, (string) ($row->business_id ?? ''), (string) $row->id])) as $alias) {
+                    $businessesByKey[$alias] = $entry;
+                }
+                if ($ownerUid !== '') {
+                    $businessesByOwner[$ownerUid][] = $entry;
+                }
+            }
+        }
+
+        $rolesById = [];
+        if (Schema::hasTable('roles')) {
+            foreach (DB::table('roles')->where('is_deleted', 0)->get() as $row) {
+                $payload = json_decode((string) ($row->payload ?? ''), true) ?: [];
+                $rawFields = $payload['fields'] ?? $payload;
+                $fields = class_exists(SyncController::class)
+                    ? SyncController::decodeFields($rawFields)
+                    : $rawFields;
+                $roleId = (string) ($fields['roleId'] ?? $row->id);
+                $roleName = trim((string) ($fields['roleName'] ?? $fields['name'] ?? ''));
+                if ($roleId !== '' && $roleName !== '') {
+                    $rolesById[$roleId] = $roleName;
+                }
+            }
+        }
+
+        $employeesByUid = [];
+        if (Schema::hasTable('employees')) {
+            foreach (DB::table('employees')->where('is_deleted', 0)->get() as $row) {
+                $payload = json_decode((string) ($row->payload ?? ''), true) ?: [];
+                $rawFields = $payload['fields'] ?? $payload;
+                $fields = class_exists(SyncController::class)
+                    ? SyncController::decodeFields($rawFields)
+                    : $rawFields;
+                $uid = trim((string) ($fields['uid'] ?? ''));
+                if ($uid === '') {
+                    continue;
+                }
+
+                $businessIds = $fields['businessIds'] ?? [];
+                if (! is_array($businessIds)) {
+                    $businessIds = $businessIds !== '' ? [$businessIds] : [];
+                }
+                if (! empty($row->business_id) && ! in_array((string) $row->business_id, $businessIds, true)) {
+                    $businessIds[] = (string) $row->business_id;
+                }
+
+                $roleIds = $fields['roleIds'] ?? (isset($fields['roleId']) ? [$fields['roleId']] : []);
+                if (! is_array($roleIds)) {
+                    $roleIds = $roleIds !== '' ? [$roleIds] : [];
+                }
+
+                $employeesByUid[$uid] = [
+                    'employeeId' => (string) $row->id,
+                    'ownerUid' => trim((string) ($fields['ownerUid'] ?? '')),
+                    'businessIds' => array_values(array_filter(array_map('strval', $businessIds))),
+                    'roleIds' => array_values(array_filter(array_map('strval', $roleIds))),
+                    'createdByUid' => ! empty($fields['createdByUid']) ? (string) $fields['createdByUid'] : null,
+                    'createdByName' => ! empty($fields['createdByName']) ? (string) $fields['createdByName'] : null,
+                    'createdByEmail' => ! empty($fields['createdByEmail']) ? (string) $fields['createdByEmail'] : null,
+                    'createdByRole' => ! empty($fields['createdByRole']) ? (string) $fields['createdByRole'] : null,
+                ];
+            }
+        }
+
+        return [
+            'businessesByKey' => $businessesByKey,
+            'businessesByOwner' => $businessesByOwner,
+            'rolesById' => $rolesById,
+            'employeesByUid' => $employeesByUid,
+        ];
+    }
+
+    /**
+     * Find staff UIDs whose owner, creator, business, or role matches a search string.
+     *
+     * @return list<string>
+     */
+    private function findStaffUidsMatchingSearch(string $search, array $context): array
+    {
+        $like = "%{$search}%";
+        $matchingUserIds = User::query()
+            ->where(function ($q) use ($like): void {
+                $q->whereRaw('LOWER(name) LIKE ?', [$like])
+                    ->orWhereRaw('LOWER(email) LIKE ?', [$like]);
+            })
+            ->pluck('id')
+            ->map(fn ($id): string => (string) $id)
+            ->all();
+
+        $matchingBusinessIds = [];
+        foreach ($context['businessesByKey'] as $key => $biz) {
+            if (str_contains(strtolower($biz['name']), $search)) {
+                $matchingBusinessIds[] = (string) $key;
+                $matchingBusinessIds[] = (string) $biz['id'];
+            }
+        }
+
+        $uids = [];
+        foreach ($context['employeesByUid'] as $uid => $emp) {
+            if (in_array($emp['ownerUid'], $matchingUserIds, true)
+                || ($emp['createdByUid'] !== null && in_array($emp['createdByUid'], $matchingUserIds, true))
+                || array_intersect($emp['businessIds'], $matchingBusinessIds) !== []) {
+                $uids[] = (string) $uid;
+
+                continue;
+            }
+            foreach ($emp['roleIds'] as $roleId) {
+                $label = strtolower($context['rolesById'][$roleId] ?? $this->humanizeRoleId($roleId));
+                if (str_contains($label, $search)) {
+                    $uids[] = (string) $uid;
+                    break;
+                }
+            }
+        }
+
+        return array_values(array_unique($uids));
+    }
+
+    private function humanizeRoleId(string $roleId): string
+    {
+        $clean = preg_replace('/^ROLE_/i', '', trim($roleId)) ?? trim($roleId);
+        $clean = str_replace(['_', '-'], ' ', $clean);
+
+        return ucwords(strtolower($clean));
     }
 
     /**
@@ -558,6 +859,25 @@ class SuperUserController extends Controller
                 'updated_at' => $now,
             ]);
 
+        if (! empty($session->user_id) && Schema::hasTable('personal_access_tokens')) {
+            DB::table('personal_access_tokens')
+                ->where('tokenable_id', (string) $session->user_id)
+                ->delete();
+        }
+
+        if (Schema::hasTable('audit_logs')) {
+            try {
+                app(MasterDataAuditService::class)->log(
+                    'superuser_sessions',
+                    $sessionId,
+                    'TERMINATE',
+                    null,
+                    ['user_id' => $session->user_id ?? null]
+                );
+            } catch (\Throwable) {
+            }
+        }
+
         return ApiResponse::success([
             'session_id' => $sessionId,
             'status' => 'TERMINATED',
@@ -658,6 +978,7 @@ class SuperUserController extends Controller
             ->get()
             ->map(function ($row) {
                 $payload = json_decode($row->payload ?? '{}', true) ?: [];
+
                 return [
                     'id' => $row->id,
                     'status' => $row->status,
@@ -767,6 +1088,7 @@ class SuperUserController extends Controller
         $formatted = $complaints->map(function ($c) {
             $c->timeline = $c->timeline ? json_decode($c->timeline, true) : [];
             $c->system_logs = $c->system_logs ? json_decode($c->system_logs, true) : null;
+
             return $c;
         });
 
@@ -803,7 +1125,7 @@ class SuperUserController extends Controller
                 [
                     'stage' => 'SUBMITTED',
                     'title' => 'Complaint Raised',
-                    'description' => 'Complaint submitted with ticket ' . $complaint->complaint_code,
+                    'description' => 'Complaint submitted with ticket '.$complaint->complaint_code,
                     'timestamp' => $complaint->created_at,
                     'is_completed' => true,
                 ],
@@ -842,7 +1164,7 @@ class SuperUserController extends Controller
                 if (empty($existingTimeline[$i]['timestamp'])) {
                     $existingTimeline[$i]['timestamp'] = $now->toIso8601String();
                 }
-                if ($i === $targetIndex && !empty($validated['resolution_summary'])) {
+                if ($i === $targetIndex && ! empty($validated['resolution_summary'])) {
                     $existingTimeline[$i]['description'] = $validated['resolution_summary'];
                 }
             } else {
@@ -916,7 +1238,7 @@ class SuperUserController extends Controller
                 );
             }
         } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::warning('Failed to dispatch complaint status update notification: '.$e->getMessage());
+            Log::warning('Failed to dispatch complaint status update notification: '.$e->getMessage());
         }
 
         return ApiResponse::success($complaint, 'Complaint status updated.');

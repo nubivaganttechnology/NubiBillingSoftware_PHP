@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Http\Controllers\Api\V1\SyncController;
 use Database\Factories\UserFactory;
 use Filament\Models\Contracts\FilamentUser;
 use Filament\Panel;
@@ -63,6 +64,7 @@ class User extends Authenticatable implements FilamentUser
         return [
             'email_verified_at' => 'datetime',
             'activated_at' => 'datetime',
+            'terms_accepted_at' => 'datetime',
             'password' => 'hashed',
             'is_deleted' => 'boolean',
             'version' => 'integer',
@@ -109,6 +111,15 @@ class User extends Authenticatable implements FilamentUser
         return in_array(strtoupper((string) $this->role), ['ADMIN', 'SUPER_ADMIN', 'DEVELOPER', 'SUPER_USER'], true);
     }
 
+    /**
+     * Platform-level SuperUser roles allowed to manage global signing keys,
+     * payment gateways, private plans, refunds, and business suspensions.
+     */
+    public function isPlatformSuperUser(): bool
+    {
+        return in_array(strtoupper((string) $this->role), ['SUPER_ADMIN', 'DEVELOPER', 'SUPER_USER'], true);
+    }
+
     public function canAccessPanel(Panel $panel): bool
     {
         return $this->isAdmin() && $this->isActive();
@@ -139,8 +150,8 @@ class User extends Authenticatable implements FilamentUser
                 ->first(function ($row) use ($userId): bool {
                     $payload = json_decode((string) $row->payload, true) ?: [];
                     $fields = $payload['fields'] ?? $payload;
-                    if (is_array($fields) && class_exists(\App\Http\Controllers\Api\V1\SyncController::class)) {
-                        $fields = \App\Http\Controllers\Api\V1\SyncController::decodeFields($fields);
+                    if (is_array($fields) && class_exists(SyncController::class)) {
+                        $fields = SyncController::decodeFields($fields);
                     }
 
                     $empUid = $fields['uid'] ?? '';
@@ -154,8 +165,8 @@ class User extends Authenticatable implements FilamentUser
             if ($employee) {
                 $payload = json_decode((string) $employee->payload, true) ?: [];
                 $fields = $payload['fields'] ?? $payload;
-                if (is_array($fields) && class_exists(\App\Http\Controllers\Api\V1\SyncController::class)) {
-                    $fields = \App\Http\Controllers\Api\V1\SyncController::decodeFields($fields);
+                if (is_array($fields) && class_exists(SyncController::class)) {
+                    $fields = SyncController::decodeFields($fields);
                 }
                 $assigned = $fields['businessIds'] ?? (isset($fields['businessId']) ? [$fields['businessId']] : []);
                 if (is_array($assigned)) {
@@ -178,8 +189,8 @@ class User extends Authenticatable implements FilamentUser
             foreach ($rows as $row) {
                 $payload = json_decode((string) $row->payload, true) ?: [];
                 $fields = $payload['fields'] ?? [];
-                if (is_array($fields) && class_exists(\App\Http\Controllers\Api\V1\SyncController::class)) {
-                    $fields = \App\Http\Controllers\Api\V1\SyncController::decodeFields($fields);
+                if (is_array($fields) && class_exists(SyncController::class)) {
+                    $fields = SyncController::decodeFields($fields);
                 }
                 $ownerUid = $fields['ownerUid'] ?? $row->owner_uid ?? '';
                 if (is_array($ownerUid)) {

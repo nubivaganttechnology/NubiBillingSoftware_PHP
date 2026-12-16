@@ -6,6 +6,7 @@ use App\Http\Responses\ApiResponse;
 use App\Services\EmployeePermissionService;
 use Closure;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpFoundation\Response;
 
 class EnsurePermission
@@ -172,6 +173,65 @@ class EnsurePermission
             ?? $request->query('outletId')
             ?? $request->header('X-Outlet-Id')
             ?? $request->route('outletId');
+
+        // Resolve business context from resource ID if not provided explicitly in request
+        if (! $businessId && $request->route('id')) {
+            $routeId = (string) $request->route('id');
+            if ($request->is('*quotations/*')) {
+                $qRow = DB::table('quotations')
+                    ->where(function ($q) use ($routeId) {
+                        $q->where('id', $routeId)->orWhere('quotation_number', $routeId);
+                    })
+                    ->first();
+                if ($qRow) {
+                    $businessId = (string) $qRow->business_id;
+                    if (! $outletId && ! empty($qRow->outlet_id)) {
+                        $outletId = (string) $qRow->outlet_id;
+                        $request->headers->set('X-Outlet-Id', $outletId);
+                    }
+                }
+            } elseif ($request->is('*invoices/*')) {
+                $invRow = DB::table('invoices')
+                    ->where(function ($q) use ($routeId) {
+                        $q->where('id', $routeId)->orWhere('invoice_number', $routeId);
+                    })
+                    ->first();
+                if ($invRow) {
+                    $businessId = (string) $invRow->business_id;
+                    if (! $outletId && ! empty($invRow->outlet_id)) {
+                        $outletId = (string) $invRow->outlet_id;
+                        $request->headers->set('X-Outlet-Id', $outletId);
+                    }
+                }
+            } elseif ($request->is('*returns/*')) {
+                $retRow = DB::table('returns')->where('id', $routeId)->first();
+                if ($retRow) {
+                    $businessId = (string) $retRow->business_id;
+                    if (! $outletId && ! empty($retRow->outlet_id)) {
+                        $outletId = (string) $retRow->outlet_id;
+                        $request->headers->set('X-Outlet-Id', $outletId);
+                    }
+                }
+            }
+        }
+
+        // If still not resolved for a staff user, fallback to the staff user's assigned/default business
+        if (strtoupper((string) $user->role) === 'STAFF' && ! $businessId) {
+            $businessId = $user->business_id ?? $user->defaultBusinessId();
+            if (! $businessId) {
+                $employee = $authorization->employeeFor($user);
+                $bIds = $employee['fields']['businessIds'] ?? $employee['fields']['businessId'] ?? [];
+                if (is_array($bIds) && ! empty($bIds)) {
+                    $businessId = (string) $bIds[0];
+                } elseif (is_string($bIds) && $bIds !== '') {
+                    $businessId = $bIds;
+                }
+            }
+        }
+
+        if ($businessId) {
+            $request->headers->set('X-Business-Id', (string) $businessId);
+        }
 
         if (strtoupper((string) $user->role) === 'STAFF' && ! $businessId) {
             return ApiResponse::error('A business context is required for this operation.', 403, null, 'PERMISSION_DENIED');

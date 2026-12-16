@@ -31,19 +31,31 @@ class InventoryController extends Controller
             return ApiResponse::success([], 'No active business selected or unauthorized.');
         }
 
+        $includeOutletGodowns = filter_var(
+            $request->query('include_outlet_godowns', $outletId ? '1' : '0'),
+            FILTER_VALIDATE_BOOLEAN
+        );
+
         $stockSvc = new \App\Services\InventoryStockService;
         $snapshot = $stockSvc->getConsolidatedStockSnapshot(
             (string) $businessId,
             $outletId ? (string) $outletId : null,
-            $variantId ? (string) $variantId : null
+            $variantId ? (string) $variantId : null,
+            null,
+            null,
+            $includeOutletGodowns
         );
 
         return ApiResponse::success([
-            'stockMap' => $snapshot['stockMap'],
-            'parentStockMap' => $snapshot['parentStockMap'],
+            'stockMap' => $includeOutletGodowns ? $snapshot['counterStockMap'] : $snapshot['stockMap'],
+            'parentStockMap' => $includeOutletGodowns ? $snapshot['counterParentStockMap'] : $snapshot['parentStockMap'],
             'parentStockUnitsMap' => $snapshot['parentStockUnitsMap'],
             'valuationMap' => $snapshot['valuationMap'],
             'reconciliationMap' => $snapshot['reconciliationMap'],
+            'outletTotalStockMap' => $snapshot['stockMap'],
+            'outletTotalParentStockMap' => $snapshot['parentStockMap'],
+            'outletTotalValuationMap' => $snapshot['valuationMap'],
+            'locationBreakdownMap' => $snapshot['locationBreakdownMap'],
             'balances' => $snapshot['balances'],
         ], 'Stock balances retrieved successfully.');
     }

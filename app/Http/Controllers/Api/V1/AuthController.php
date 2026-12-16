@@ -10,6 +10,7 @@ use App\Http\Requests\Auth\VerifyOtpRequest;
 use App\Http\Responses\ApiResponse;
 use App\Mail\SendOtpMail;
 use App\Models\EmailOtp;
+use App\Models\TermsAndCondition;
 use App\Models\User;
 use App\Models\UserDocument;
 use App\Services\EmployeePermissionService;
@@ -41,12 +42,39 @@ class AuthController extends Controller
         }
 
         return DB::transaction(function () use ($request) {
+            $currentTerms = TermsAndCondition::query()
+                ->published()
+                ->orderByDesc('published_at')
+                ->orderByDesc('id')
+                ->lockForUpdate()
+                ->first();
+
+            if (! $currentTerms) {
+                return ApiResponse::error(
+                    'No Terms & Conditions have been published yet. Registration cannot proceed until Terms & Conditions are available.',
+                    422,
+                    ['terms_version' => ['No published Terms & Conditions are currently available.']],
+                    'TERMS_NOT_PUBLISHED'
+                );
+            }
+
+            $submittedVersion = trim((string) $request->input('terms_version'));
+            if ($submittedVersion !== (string) $currentTerms->version) {
+                return ApiResponse::error(
+                    'The Terms & Conditions have been updated. Please review and accept the latest version before registering.',
+                    422,
+                    ['terms_version' => ['The submitted Terms & Conditions version is outdated. Please review and accept the latest version.']],
+                    'TERMS_VERSION_OUTDATED',
+                    ['current_version' => $currentTerms->version]
+                );
+            }
+
             $photoPath = null;
             if ($request->hasFile('photo')) {
                 $photoPath = $request->file('photo')->store('photos', 'private');
             }
 
-            // Create user with forced INACTIVE status and USER role
+            // Create user with forced INACTIVE status, USER role, and server-recorded Terms acceptance
             $user = new User([
                 'name' => $request->name,
                 'email' => $request->email,
@@ -57,6 +85,8 @@ class AuthController extends Controller
             ]);
             $user->role = 'USER';
             $user->status = 'INACTIVE'; // Explicitly enforce INACTIVE regardless of request
+            $user->accepted_terms_version = $currentTerms->version;
+            $user->terms_accepted_at = now();
             $user->save();
 
             // Store Aadhaar Document

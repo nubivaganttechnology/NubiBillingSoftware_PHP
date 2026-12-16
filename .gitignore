@@ -2,7 +2,12 @@
 .DS_Store
 .env
 .env.backup
+.env.local
+.env.*.local
 .env.production
+*.key
+*.p12
+*.pfx
 .phpactor.json
 .phpunit.result.cache
 /.codex
@@ -29,3 +34,124 @@ _ide_helper.php
 Homestead.json
 Homestead.yaml
 Thumbs.db
+# ==================================================
+# LARAVEL ENVIRONMENT AND SECRETS
+# ==================================================
+.env
+.env.*
+!.env.example
+!.env.testing.example
+
+# Signing keys, certificates and private credentials
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+secrets/
+private/
+storage/keys/
+storage/secrets/
+
+# ==================================================
+# DEPENDENCIES
+# ==================================================
+/vendor/
+/node_modules/
+
+# ==================================================
+# LOCAL DATABASES AND DATABASE DUMPS
+# ==================================================
+*.sqlite
+*.sqlite3
+*.db
+*.sql
+*.sql.gz
+database/*.sqlite
+database/*.sqlite3
+database/*.db
+database/dumps/
+database/backups/
+
+# ==================================================
+# LOCAL STORAGE AND GENERATED FILES
+# ==================================================
+/storage/*.key
+/storage/app/*
+!/storage/app/.gitignore
+/storage/framework/cache/*
+!/storage/framework/cache/.gitignore
+/storage/framework/sessions/*
+!/storage/framework/sessions/.gitignore
+/storage/framework/testing/*
+!/storage/framework/testing/.gitignore
+/storage/framework/views/*
+!/storage/framework/views/.gitignore
+/storage/logs/*
+!/storage/logs/.gitignore
+
+# ==================================================
+# LOGS AND DEBUG OUTPUT
+# ==================================================
+*.log
+npm-debug.log*
+yarn-debug.log*
+php_errors.log
+debug.log
+output.txt
+*.trace
+
+# ==================================================
+# TEST OUTPUT AND COVERAGE
+# ==================================================
+/coverage/
+/build/coverage/
+.phpunit.cache/
+/phpunit.result.cache
+/.phpunit-watcher.yml
+tests/_output/
+tests/_support/_generated/
+
+# ==================================================
+# IDE AND OPERATING SYSTEM
+# ==================================================
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ==================================================
+# TEMPORARY AND LOCAL DEVELOPMENT FILES
+# ==================================================
+/tmp/
+/temp/
+/.cache/
+/.cache-*/
+*.tmp
+*.bak
+*.swp
+*.swo
+*.orig
+
+# ==================================================
+# LOCAL DEVELOPMENT TOOLS
+# ==================================================
+.phpactor.json
+.phpunit-watcher.yml
+/.fleet/
+
+# ==================================================
+# GENERATED FRONTEND BUILD OUTPUT
+# ==================================================
+/public/build/
+/public/hot
+/public/storage
+
+# ==================================================
+# LOCAL TEST ARTIFACTS
+# ==================================================
+/storage/testing/
+/storage/test-artifacts/
+/artifacts/
