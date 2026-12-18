@@ -3,14 +3,19 @@
 namespace App\Services\Subscription\Gateway;
 
 use App\Exceptions\SubscriptionException;
+use App\Models\GatewayWebhookEvent as GatewayWebhookEventRecord;
 use App\Models\SubscriptionAuditLog;
 use App\Models\SubscriptionPayment;
 use App\Models\SubscriptionPaymentAttempt;
 use App\Services\Subscription\SubscriptionLedgerService;
 use App\Services\Subscription\SubscriptionPurchaseService;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use ReflectionMethod;
+use Throwable;
 
 /**
  * Coordinates gateway-agnostic public subscription purchases across primary (Paytm)
@@ -306,12 +311,23 @@ class SubscriptionGatewayOrchestrator
             );
         }
 
-        $payload = json_decode($rawBody, true);
+        $payload = $this->decodeWebhookPayload($adapter, $rawBody, $headers);
         if (! is_array($payload)) {
-            throw new SubscriptionException('Webhook payload must be valid JSON.', 'INVALID_WEBHOOK_PAYLOAD', 400);
+            throw new SubscriptionException('Webhook payload must be a valid supported format.', 'INVALID_WEBHOOK_PAYLOAD', 400);
         }
 
-        $event = $adapter->parseWebhookPayload($payload);
+        $payloadSha256 = $this->canonicalWebhookPayloadSha256($payload);
+        $event = $this->parseAdapterWebhook($adapter, $payload, $headers);
+        $gatewayEventId = $event->gatewayEventId !== null && trim($event->gatewayEventId) !== ''
+            ? trim($event->gatewayEventId)
+            : 'sha256:'.$payloadSha256;
+        $eventIdSource = $event->gatewayEventId !== null && trim($event->gatewayEventId) !== ''
+            ? ($event->eventIdSource ?? GatewayWebhookEventRecord::SOURCE_PROVIDER_HEADER)
+            : GatewayWebhookEventRecord::SOURCE_PAYLOAD_SHA256_FALLBACK;
+        $eventType = $event->eventType !== null && trim($event->eventType) !== ''
+            ? substr(trim($event->eventType), 0, 100)
+            : $event->status;
+
         if ($event->externalOrderId === null || trim($event->externalOrderId) === '') {
             throw new SubscriptionException(
                 'Webhook payload must include a gateway order reference.',
@@ -342,6 +358,462 @@ class SubscriptionGatewayOrchestrator
             );
         }
 
+        $payment = SubscriptionPayment::query()->find($attempt->subscription_payment_id);
+        if (! $payment) {
+            throw new SubscriptionException('Associated subscription payment not found.', 'PAYMENT_NOT_FOUND', 404);
+        }
+
+        $inboxEnabled = Schema::hasTable('gateway_webhook_events');
+        $precheckInbox = $inboxEnabled
+            ? GatewayWebhookEventRecord::query()
+                ->where('gateway_provider', $event->provider)
+                ->where('gateway_event_id', $gatewayEventId)
+                ->first()
+            : null;
+
+        $skipPreValidation = $precheckInbox !== null
+            && (
+                ! hash_equals((string) $precheckInbox->payload_sha256, $payloadSha256)
+                || in_array((string) $precheckInbox->processing_status, [
+                    GatewayWebhookEventRecord::STATUS_COMPLETED,
+                    GatewayWebhookEventRecord::STATUS_CONFLICT,
+                ], true)
+            );
+
+        if (! $skipPreValidation) {
+            $this->validateWebhookPaymentAndAmounts($attempt, $payment, $event);
+        }
+
+        $claimedEventId = null;
+        if ($inboxEnabled && $precheckInbox === null) {
+            $claimedEventId = $this->tryClaimWebhookEvent(
+                provider: $event->provider,
+                gatewayEventId: $gatewayEventId,
+                eventIdSource: $eventIdSource,
+                eventType: $eventType,
+                externalOrderId: trim($event->externalOrderId),
+                externalTransactionId: $event->externalTransactionId,
+                payment: $payment,
+                payloadSha256: $payloadSha256,
+                nowUtc: ($atUtc ?? CarbonImmutable::now('UTC'))->utc(),
+            );
+        }
+
+        try {
+            $txResult = $this->ledger->withBusinessLock((string) $payment->business_id, function ($business, CarbonImmutable $nowUtc) use (
+                $payment,
+                $attempt,
+                $event,
+                $inboxEnabled,
+                $gatewayEventId,
+                $payloadSha256,
+            ): array {
+                $lockedPayment = SubscriptionPayment::query()->where('id', (string) $payment->id)->lockForUpdate()->firstOrFail();
+                $attempts = $this->loadLockedPaymentAttempts((string) $lockedPayment->id);
+                $lockedAttempt = $attempts->firstWhere('id', (string) $attempt->id)
+                    ?? SubscriptionPaymentAttempt::query()->where('id', (string) $attempt->id)->lockForUpdate()->firstOrFail();
+
+                $lockedEvent = null;
+                if ($inboxEnabled) {
+                    $lockedEvent = GatewayWebhookEventRecord::query()
+                        ->where('gateway_provider', $event->provider)
+                        ->where('gateway_event_id', $gatewayEventId)
+                        ->lockForUpdate()
+                        ->first();
+
+                    if ($lockedEvent !== null && $lockedEvent->id !== null) {
+                        $isFreshPreClaim = (string) $lockedEvent->processing_status === GatewayWebhookEventRecord::STATUS_PROCESSING
+                            && (int) $lockedEvent->delivery_count === 1
+                            && $lockedEvent->processed_at === null
+                            && hash_equals((string) $lockedEvent->payload_sha256, $payloadSha256);
+
+                        if (! hash_equals((string) $lockedEvent->payload_sha256, $payloadSha256)) {
+                            return $this->recordWebhookPayloadConflictLocked(
+                                lockedEvent: $lockedEvent,
+                                lockedPayment: $lockedPayment,
+                                event: $event,
+                                incomingPayloadSha256: $payloadSha256,
+                                nowUtc: $nowUtc,
+                            );
+                        }
+
+                        if (in_array((string) $lockedEvent->processing_status, [
+                            GatewayWebhookEventRecord::STATUS_COMPLETED,
+                            GatewayWebhookEventRecord::STATUS_CONFLICT,
+                        ], true)) {
+                            $lockedEvent->delivery_count = ((int) $lockedEvent->delivery_count) + 1;
+                            $lockedEvent->last_seen_at = $nowUtc;
+                            $lockedEvent->save();
+
+                            return [
+                                'processed' => false,
+                                'idempotent_replay' => true,
+                                'event_id' => $gatewayEventId,
+                                'payment' => $lockedPayment->fresh(['attempts', 'events']),
+                                'subscription' => $lockedPayment->subscription?->fresh(['featureSnapshots', 'limitSnapshots']),
+                            ];
+                        }
+
+                        if (! $isFreshPreClaim) {
+                            $this->validateWebhookPaymentAndAmounts($lockedAttempt, $lockedPayment, $event);
+                            $lockedEvent->delivery_count = ((int) $lockedEvent->delivery_count) + 1;
+                            $lockedEvent->last_seen_at = $nowUtc;
+                            $lockedEvent->processing_status = GatewayWebhookEventRecord::STATUS_PROCESSING;
+                            $lockedEvent->response_code = null;
+                            $lockedEvent->response_summary = null;
+                            $lockedEvent->save();
+                        }
+                    }
+                }
+
+                $outcome = $this->processLockedWebhookEvent(
+                    lockedPayment: $lockedPayment,
+                    attempts: $attempts,
+                    lockedAttempt: $lockedAttempt,
+                    event: $event,
+                    nowUtc: $nowUtc,
+                );
+
+                if ($lockedEvent !== null) {
+                    $conflict = is_array($outcome['__conflict_exception'] ?? null) ? $outcome['__conflict_exception'] : null;
+                    $lockedEvent->processing_status = $conflict !== null
+                        ? GatewayWebhookEventRecord::STATUS_CONFLICT
+                        : GatewayWebhookEventRecord::STATUS_COMPLETED;
+                    $lockedEvent->http_status = $conflict !== null ? (int) ($conflict['status'] ?? 409) : 200;
+                    $lockedEvent->response_code = $conflict !== null
+                        ? (string) ($conflict['code'] ?? 'WEBHOOK_CONFLICT')
+                        : (! empty($outcome['idempotent_replay']) ? 'IDEMPOTENT_REPLAY' : 'WEBHOOK_PROCESSED');
+                    $lockedEvent->response_summary = substr(
+                        $conflict !== null
+                            ? (string) ($conflict['message'] ?? 'Webhook conflict recorded.')
+                            : (! empty($outcome['superseded_attempt'])
+                                ? 'Superseded attempt webhook recorded.'
+                                : 'Webhook processed cleanly.'),
+                        0,
+                        255
+                    );
+                    $lockedEvent->external_transaction_id = $lockedEvent->external_transaction_id ?? $event->externalTransactionId;
+                    $lockedEvent->processed_at = $nowUtc;
+                    $lockedEvent->save();
+                    $outcome['event_id'] = $gatewayEventId;
+                }
+
+                return $outcome;
+            }, $atUtc);
+        } catch (Throwable $e) {
+            if ($inboxEnabled) {
+                $this->markWebhookEventFailed($event->provider, $gatewayEventId, $claimedEventId, $e);
+            }
+            throw $e;
+        }
+
+        $this->throwIfConflictException($txResult);
+
+        return $txResult;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function processLockedWebhookEvent(
+        SubscriptionPayment $lockedPayment,
+        Collection $attempts,
+        SubscriptionPaymentAttempt $lockedAttempt,
+        GatewayWebhookEvent $event,
+        CarbonImmutable $nowUtc,
+    ): array {
+        $currentStatus = strtoupper((string) $lockedPayment->status);
+        $isSuperseded = $this->isAttemptSuperseded($attempts, $lockedAttempt);
+
+        // Already verified payment: allow exact idempotent replay; preserve conflicting capture evidence and fail safely.
+        if ($currentStatus === SubscriptionPayment::STATUS_VERIFIED) {
+            $verifiedAttempt = $attempts->first(
+                fn (SubscriptionPaymentAttempt $candidate): bool => strtoupper((string) $candidate->attempt_status) === SubscriptionPaymentAttempt::STATUS_VERIFIED
+            );
+
+            if ($event->status === GatewayWebhookEvent::STATUS_VERIFIED) {
+                $existingRef = (string) ($lockedPayment->payment_reference ?? '');
+                $isSameAttempt = $verifiedAttempt === null || (string) $verifiedAttempt->id === (string) $lockedAttempt->id;
+                $isSameTransaction = $event->externalTransactionId === null
+                    ? $isSameAttempt
+                    : $existingRef === $event->externalTransactionId;
+
+                if ($isSameAttempt && $isSameTransaction) {
+                    return [
+                        'processed' => false,
+                        'idempotent_replay' => true,
+                        'payment' => $lockedPayment->fresh(['attempts', 'events']),
+                        'subscription' => $lockedPayment->subscription?->fresh(['featureSnapshots', 'limitSnapshots']),
+                    ];
+                }
+
+                return $this->recordConflictingCaptureLocked(
+                    lockedPayment: $lockedPayment,
+                    lockedAttempt: $lockedAttempt,
+                    verifiedAttempt: $verifiedAttempt,
+                    provider: $event->provider,
+                    externalOrderId: $event->externalOrderId,
+                    externalTransactionId: $event->externalTransactionId,
+                    amountPaise: $event->amountPaise,
+                    currency: $event->currency,
+                    actorId: $event->provider.'_WEBHOOK',
+                    rawPayload: $event->rawPayload,
+                    nowUtc: $nowUtc,
+                );
+            }
+
+            // Late FAILED webhook from an older superseded attempt must never downgrade or trigger retries.
+            if ($event->status === GatewayWebhookEvent::STATUS_FAILED
+                && ($isSuperseded || ($verifiedAttempt !== null && (string) $verifiedAttempt->id !== (string) $lockedAttempt->id))) {
+                $this->updateAttemptFailureMetadataLocked(
+                    lockedAttempt: $lockedAttempt,
+                    failureClassification: $event->failureClassification,
+                    externalTransactionId: $event->externalTransactionId,
+                    failureReason: $event->failureReason,
+                    nowUtc: $nowUtc,
+                );
+
+                $this->ledger->recordPaymentEvent(
+                    payment: $lockedPayment,
+                    fromStatus: SubscriptionPayment::STATUS_VERIFIED,
+                    toStatus: SubscriptionPayment::STATUS_VERIFIED,
+                    actorType: SubscriptionAuditLog::ACTOR_GATEWAY,
+                    actorId: $event->provider.'_WEBHOOK',
+                    externalReference: $event->externalTransactionId ?? $event->externalOrderId,
+                    reason: 'Ignored late failure webhook from superseded attempt after payment was already verified',
+                    payload: $this->supersededAttemptEventPayload($attempts, $lockedAttempt, $event->failureClassification),
+                    occurredAtUtc: $nowUtc,
+                );
+
+                return [
+                    'processed' => false,
+                    'idempotent_replay' => false,
+                    'superseded_attempt' => true,
+                    'payment' => $lockedPayment->fresh(['attempts', 'events']),
+                    'subscription' => $lockedPayment->subscription?->fresh(['featureSnapshots', 'limitSnapshots']),
+                ];
+            }
+
+            return $this->recordConflictingFailureAfterVerifiedLocked(
+                lockedPayment: $lockedPayment,
+                lockedAttempt: $lockedAttempt,
+                event: $event,
+                nowUtc: $nowUtc,
+            );
+        }
+
+        if ($currentStatus === SubscriptionPayment::STATUS_FAILED && $event->status === GatewayWebhookEvent::STATUS_FAILED) {
+            return [
+                'processed' => false,
+                'idempotent_replay' => true,
+                'payment' => $lockedPayment->fresh(['attempts', 'events']),
+                'subscription' => null,
+            ];
+        }
+
+        if ($currentStatus !== SubscriptionPayment::STATUS_INITIATED) {
+            if ($event->status === GatewayWebhookEvent::STATUS_VERIFIED) {
+                return $this->recordLateCaptureOnTerminalPaymentLocked(
+                    lockedPayment: $lockedPayment,
+                    lockedAttempt: $lockedAttempt,
+                    currentStatus: $currentStatus,
+                    provider: $event->provider,
+                    externalOrderId: $event->externalOrderId,
+                    externalTransactionId: $event->externalTransactionId,
+                    amountPaise: $event->amountPaise,
+                    currency: $event->currency,
+                    actorType: SubscriptionAuditLog::ACTOR_GATEWAY,
+                    actorId: $event->provider.'_WEBHOOK',
+                    rawPayload: $event->rawPayload,
+                    errorCode: 'INVALID_PAYMENT_STATE_FOR_WEBHOOK',
+                    message: "Webhook cannot update payment in status '{$currentStatus}'.",
+                    reason: "Rejected capture webhook received while payment was in '{$currentStatus}' status; manual reconciliation required",
+                    nowUtc: $nowUtc,
+                );
+            }
+
+            throw new SubscriptionException(
+                "Webhook cannot update payment in status '{$currentStatus}'.",
+                'INVALID_PAYMENT_STATE_FOR_WEBHOOK',
+                409
+            );
+        }
+
+        if ($event->status === GatewayWebhookEvent::STATUS_VERIFIED) {
+            $lockedPayment->gateway_provider = $event->provider;
+            $lockedPayment->save();
+
+            $lockedAttempt->attempt_status = SubscriptionPaymentAttempt::STATUS_VERIFIED;
+            $lockedAttempt->external_transaction_id = $event->externalTransactionId ?? $lockedAttempt->external_order_id;
+            $lockedAttempt->is_ambiguous = false;
+            $lockedAttempt->reconciled_at = $nowUtc;
+            $lockedAttempt->save();
+
+            $verified = $this->purchases->verifyPaymentAndCreateEntitlementLocked(
+                businessId: (string) $lockedPayment->business_id,
+                paymentId: (string) $lockedPayment->id,
+                actorType: SubscriptionAuditLog::ACTOR_GATEWAY,
+                actorId: $event->provider.'_WEBHOOK',
+                paymentReference: $event->externalTransactionId ?? ($event->externalOrderId ?? 'WEBHOOK_VERIFIED'),
+                nowUtc: $nowUtc,
+            );
+
+            return [
+                'processed' => true,
+                'idempotent_replay' => false,
+                'payment' => $verified['payment']->fresh(['attempts', 'events']),
+                'subscription' => $verified['subscription'],
+            ];
+        }
+
+        if ($event->status === GatewayWebhookEvent::STATUS_FAILED) {
+            $this->updateAttemptFailureMetadataLocked(
+                lockedAttempt: $lockedAttempt,
+                failureClassification: $event->failureClassification,
+                externalTransactionId: $event->externalTransactionId,
+                failureReason: $event->failureReason,
+                nowUtc: $nowUtc,
+            );
+
+            if ($isSuperseded) {
+                $this->ledger->recordPaymentEvent(
+                    payment: $lockedPayment,
+                    fromStatus: SubscriptionPayment::STATUS_INITIATED,
+                    toStatus: SubscriptionPayment::STATUS_INITIATED,
+                    actorType: SubscriptionAuditLog::ACTOR_GATEWAY,
+                    actorId: $event->provider.'_WEBHOOK',
+                    externalReference: $event->externalTransactionId ?? $event->externalOrderId,
+                    reason: 'Ignored failure webhook for superseded attempt while newer attempt remains viable',
+                    payload: $this->supersededAttemptEventPayload($attempts, $lockedAttempt, $event->failureClassification),
+                    occurredAtUtc: $nowUtc,
+                );
+
+                return [
+                    'processed' => false,
+                    'idempotent_replay' => false,
+                    'superseded_attempt' => true,
+                    'payment' => $lockedPayment->fresh(['attempts', 'events']),
+                    'subscription' => null,
+                ];
+            }
+
+            $failed = $this->purchases->recordPaymentFailureLocked(
+                businessId: (string) $lockedPayment->business_id,
+                paymentId: (string) $lockedPayment->id,
+                failureReason: $event->failureReason ?? 'Gateway webhook confirmed payment failure',
+                nowUtc: $nowUtc,
+                actorType: SubscriptionAuditLog::ACTOR_GATEWAY,
+                actorId: $event->provider.'_WEBHOOK',
+                externalReference: $event->externalTransactionId ?? $event->externalOrderId,
+            );
+
+            return [
+                'processed' => true,
+                'idempotent_replay' => false,
+                'payment' => $failed->fresh(['attempts', 'events']),
+                'subscription' => null,
+            ];
+        }
+
+        // Pending/intermediate webhook leaves payment INITIATED and logs an immutable payment event.
+        $this->ledger->recordPaymentEvent(
+            payment: $lockedPayment,
+            fromStatus: SubscriptionPayment::STATUS_INITIATED,
+            toStatus: SubscriptionPayment::STATUS_INITIATED,
+            actorType: SubscriptionAuditLog::ACTOR_GATEWAY,
+            actorId: $event->provider.'_WEBHOOK',
+            externalReference: $event->externalTransactionId ?? $event->externalOrderId,
+            reason: 'Gateway webhook reported pending status',
+            payload: [
+                'gateway_attempt_id' => (string) $lockedAttempt->id,
+                'attempt_number' => (int) $lockedAttempt->attempt_number,
+                'superseded_attempt' => $isSuperseded,
+            ],
+            occurredAtUtc: $nowUtc,
+        );
+
+        return [
+            'processed' => true,
+            'idempotent_replay' => false,
+            'payment' => $lockedPayment->fresh(['attempts', 'events']),
+            'subscription' => null,
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     * @param  array<string, string|array<int, string>|null>  $headers
+     */
+    private function parseAdapterWebhook(PaymentGatewayInterface $adapter, array $payload, array $headers): GatewayWebhookEvent
+    {
+        $method = new ReflectionMethod($adapter, 'parseWebhookPayload');
+        if ($method->getNumberOfParameters() >= 2) {
+            return $adapter->parseWebhookPayload($payload, $headers);
+        }
+
+        return $adapter->parseWebhookPayload($payload);
+    }
+
+    /**
+     * @param  array<string, string|array<int, string>|null>  $headers
+     * @return array<string, mixed>|null
+     */
+    private function decodeWebhookPayload(PaymentGatewayInterface $adapter, string $rawBody, array $headers): ?array
+    {
+        if (method_exists($adapter, 'decodeWebhookPayload')) {
+            return $adapter->decodeWebhookPayload($rawBody, $headers);
+        }
+
+        $decoded = json_decode($rawBody, true);
+
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     */
+    private function canonicalWebhookPayloadSha256(array $payload): string
+    {
+        $canonicalize = static function (mixed $value) use (&$canonicalize): mixed {
+            if (! is_array($value)) {
+                return $value;
+            }
+            if (array_is_list($value)) {
+                return array_map($canonicalize, $value);
+            }
+            ksort($value);
+            foreach ($value as $k => $v) {
+                $value[$k] = $canonicalize($v);
+            }
+
+            return $value;
+        };
+
+        $encoded = json_encode(
+            $canonicalize($payload),
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
+        );
+
+        return hash('sha256', $encoded);
+    }
+
+    private function validateWebhookPaymentAndAmounts(
+        SubscriptionPaymentAttempt $attempt,
+        SubscriptionPayment $payment,
+        GatewayWebhookEvent $event,
+    ): void {
+        if ($this->registry->adapterFor($event->provider) instanceof PaytmGatewayAdapter) {
+            $configuredMid = trim((string) config('subscription.gateways.paytm.merchant_id', ''));
+            $reportedMid = trim((string) ($event->merchantId ?? ''));
+            if ($configuredMid === '' || $reportedMid === '' || ! hash_equals($configuredMid, $reportedMid)) {
+                throw new SubscriptionException(
+                    'Paytm webhook merchant ID (MID) is missing or does not match configured merchant.',
+                    'WEBHOOK_MERCHANT_MISMATCH',
+                    403
+                );
+            }
+        }
+
         if ($event->paymentId !== null && $event->paymentId !== '' && (string) $attempt->subscription_payment_id !== $event->paymentId) {
             throw new SubscriptionException(
                 'Webhook payment ownership mismatch.',
@@ -350,12 +822,16 @@ class SubscriptionGatewayOrchestrator
             );
         }
 
-        $payment = SubscriptionPayment::query()->find($attempt->subscription_payment_id);
-        if (! $payment) {
-            throw new SubscriptionException('Associated subscription payment not found.', 'PAYMENT_NOT_FOUND', 404);
-        }
-
         if ($event->status === GatewayWebhookEvent::STATUS_VERIFIED) {
+            if ($this->registry->adapterFor($event->provider) instanceof PaytmGatewayAdapter
+                && ($event->externalTransactionId === null || trim($event->externalTransactionId) === '')) {
+                throw new SubscriptionException(
+                    'Paytm verified webhook must include transaction ID (TXNID).',
+                    'WEBHOOK_TRANSACTION_ID_REQUIRED',
+                    422
+                );
+            }
+
             if ($event->amountPaise === null || (int) $event->amountPaise !== (int) $payment->amount_paise) {
                 throw new SubscriptionException(
                     'Webhook transaction amount is missing or does not match expected payment amount.',
@@ -373,256 +849,165 @@ class SubscriptionGatewayOrchestrator
                     422
                 );
             }
-        } else {
-            if ($event->amountPaise !== null && (int) $event->amountPaise !== (int) $payment->amount_paise) {
-                throw new SubscriptionException(
-                    'Webhook transaction amount mismatch.',
-                    'WEBHOOK_AMOUNT_MISMATCH',
-                    422
-                );
-            }
 
-            $reportedCurrency = strtoupper(trim((string) ($event->currency ?? '')));
-            if ($reportedCurrency !== '' && $reportedCurrency !== strtoupper(trim((string) $payment->currency))) {
-                throw new SubscriptionException(
-                    'Webhook transaction currency mismatch.',
-                    'WEBHOOK_CURRENCY_MISMATCH',
-                    422
-                );
-            }
+            return;
         }
 
-        $txResult = $this->ledger->withBusinessLock((string) $payment->business_id, function ($business, CarbonImmutable $nowUtc) use (
-            $payment,
-            $attempt,
-            $event,
-        ): array {
-            $lockedPayment = SubscriptionPayment::query()->where('id', (string) $payment->id)->lockForUpdate()->firstOrFail();
-            $attempts = $this->loadLockedPaymentAttempts((string) $lockedPayment->id);
-            $lockedAttempt = $attempts->firstWhere('id', (string) $attempt->id)
-                ?? SubscriptionPaymentAttempt::query()->where('id', (string) $attempt->id)->lockForUpdate()->firstOrFail();
-
-            $currentStatus = strtoupper((string) $lockedPayment->status);
-            $isSuperseded = $this->isAttemptSuperseded($attempts, $lockedAttempt);
-
-            // Already verified payment: allow exact idempotent replay; preserve conflicting capture evidence and fail safely.
-            if ($currentStatus === SubscriptionPayment::STATUS_VERIFIED) {
-                $verifiedAttempt = $attempts->first(
-                    fn (SubscriptionPaymentAttempt $candidate): bool => strtoupper((string) $candidate->attempt_status) === SubscriptionPaymentAttempt::STATUS_VERIFIED
-                );
-
-                if ($event->status === GatewayWebhookEvent::STATUS_VERIFIED) {
-                    $existingRef = (string) ($lockedPayment->payment_reference ?? '');
-                    $isSameAttempt = $verifiedAttempt === null || (string) $verifiedAttempt->id === (string) $lockedAttempt->id;
-                    $isSameTransaction = $event->externalTransactionId === null
-                        ? $isSameAttempt
-                        : $existingRef === $event->externalTransactionId;
-
-                    if ($isSameAttempt && $isSameTransaction) {
-                        return [
-                            'processed' => false,
-                            'idempotent_replay' => true,
-                            'payment' => $lockedPayment->fresh(['attempts', 'events']),
-                            'subscription' => $lockedPayment->subscription?->fresh(['featureSnapshots', 'limitSnapshots']),
-                        ];
-                    }
-
-                    return $this->recordConflictingCaptureLocked(
-                        lockedPayment: $lockedPayment,
-                        lockedAttempt: $lockedAttempt,
-                        verifiedAttempt: $verifiedAttempt,
-                        provider: $event->provider,
-                        externalOrderId: $event->externalOrderId,
-                        externalTransactionId: $event->externalTransactionId,
-                        amountPaise: $event->amountPaise,
-                        currency: $event->currency,
-                        actorId: $event->provider.'_WEBHOOK',
-                        rawPayload: $event->rawPayload,
-                        nowUtc: $nowUtc,
-                    );
-                }
-
-                // Late FAILED webhook from an older superseded attempt must never downgrade or trigger retries.
-                if ($event->status === GatewayWebhookEvent::STATUS_FAILED
-                    && ($isSuperseded || ($verifiedAttempt !== null && (string) $verifiedAttempt->id !== (string) $lockedAttempt->id))) {
-                    $this->updateAttemptFailureMetadataLocked(
-                        lockedAttempt: $lockedAttempt,
-                        failureClassification: $event->failureClassification,
-                        externalTransactionId: $event->externalTransactionId,
-                        failureReason: $event->failureReason,
-                        nowUtc: $nowUtc,
-                    );
-
-                    $this->ledger->recordPaymentEvent(
-                        payment: $lockedPayment,
-                        fromStatus: SubscriptionPayment::STATUS_VERIFIED,
-                        toStatus: SubscriptionPayment::STATUS_VERIFIED,
-                        actorType: SubscriptionAuditLog::ACTOR_GATEWAY,
-                        actorId: $event->provider.'_WEBHOOK',
-                        externalReference: $event->externalTransactionId ?? $event->externalOrderId,
-                        reason: 'Ignored late failure webhook from superseded attempt after payment was already verified',
-                        payload: $this->supersededAttemptEventPayload($attempts, $lockedAttempt, $event->failureClassification),
-                        occurredAtUtc: $nowUtc,
-                    );
-
-                    return [
-                        'processed' => false,
-                        'idempotent_replay' => false,
-                        'superseded_attempt' => true,
-                        'payment' => $lockedPayment->fresh(['attempts', 'events']),
-                        'subscription' => $lockedPayment->subscription?->fresh(['featureSnapshots', 'limitSnapshots']),
-                    ];
-                }
-
-                return $this->recordConflictingFailureAfterVerifiedLocked(
-                    lockedPayment: $lockedPayment,
-                    lockedAttempt: $lockedAttempt,
-                    event: $event,
-                    nowUtc: $nowUtc,
-                );
-            }
-
-            if ($currentStatus === SubscriptionPayment::STATUS_FAILED && $event->status === GatewayWebhookEvent::STATUS_FAILED) {
-                return [
-                    'processed' => false,
-                    'idempotent_replay' => true,
-                    'payment' => $lockedPayment->fresh(['attempts', 'events']),
-                    'subscription' => null,
-                ];
-            }
-
-            if ($currentStatus !== SubscriptionPayment::STATUS_INITIATED) {
-                if ($event->status === GatewayWebhookEvent::STATUS_VERIFIED) {
-                    return $this->recordLateCaptureOnTerminalPaymentLocked(
-                        lockedPayment: $lockedPayment,
-                        lockedAttempt: $lockedAttempt,
-                        currentStatus: $currentStatus,
-                        provider: $event->provider,
-                        externalOrderId: $event->externalOrderId,
-                        externalTransactionId: $event->externalTransactionId,
-                        amountPaise: $event->amountPaise,
-                        currency: $event->currency,
-                        actorType: SubscriptionAuditLog::ACTOR_GATEWAY,
-                        actorId: $event->provider.'_WEBHOOK',
-                        rawPayload: $event->rawPayload,
-                        errorCode: 'INVALID_PAYMENT_STATE_FOR_WEBHOOK',
-                        message: "Webhook cannot update payment in status '{$currentStatus}'.",
-                        reason: "Rejected capture webhook received while payment was in '{$currentStatus}' status; manual reconciliation required",
-                        nowUtc: $nowUtc,
-                    );
-                }
-
-                throw new SubscriptionException(
-                    "Webhook cannot update payment in status '{$currentStatus}'.",
-                    'INVALID_PAYMENT_STATE_FOR_WEBHOOK',
-                    409
-                );
-            }
-
-            if ($event->status === GatewayWebhookEvent::STATUS_VERIFIED) {
-                $lockedPayment->gateway_provider = $event->provider;
-                $lockedPayment->save();
-
-                $lockedAttempt->attempt_status = SubscriptionPaymentAttempt::STATUS_VERIFIED;
-                $lockedAttempt->external_transaction_id = $event->externalTransactionId ?? $lockedAttempt->external_order_id;
-                $lockedAttempt->is_ambiguous = false;
-                $lockedAttempt->reconciled_at = $nowUtc;
-                $lockedAttempt->save();
-
-                $verified = $this->purchases->verifyPaymentAndCreateEntitlementLocked(
-                    businessId: (string) $lockedPayment->business_id,
-                    paymentId: (string) $lockedPayment->id,
-                    actorType: SubscriptionAuditLog::ACTOR_GATEWAY,
-                    actorId: $event->provider.'_WEBHOOK',
-                    paymentReference: $event->externalTransactionId ?? ($event->externalOrderId ?? 'WEBHOOK_VERIFIED'),
-                    nowUtc: $nowUtc,
-                );
-
-                return [
-                    'processed' => true,
-                    'idempotent_replay' => false,
-                    'payment' => $verified['payment']->fresh(['attempts', 'events']),
-                    'subscription' => $verified['subscription'],
-                ];
-            }
-
-            if ($event->status === GatewayWebhookEvent::STATUS_FAILED) {
-                $this->updateAttemptFailureMetadataLocked(
-                    lockedAttempt: $lockedAttempt,
-                    failureClassification: $event->failureClassification,
-                    externalTransactionId: $event->externalTransactionId,
-                    failureReason: $event->failureReason,
-                    nowUtc: $nowUtc,
-                );
-
-                if ($isSuperseded) {
-                    $this->ledger->recordPaymentEvent(
-                        payment: $lockedPayment,
-                        fromStatus: SubscriptionPayment::STATUS_INITIATED,
-                        toStatus: SubscriptionPayment::STATUS_INITIATED,
-                        actorType: SubscriptionAuditLog::ACTOR_GATEWAY,
-                        actorId: $event->provider.'_WEBHOOK',
-                        externalReference: $event->externalTransactionId ?? $event->externalOrderId,
-                        reason: 'Ignored failure webhook for superseded attempt while newer attempt remains viable',
-                        payload: $this->supersededAttemptEventPayload($attempts, $lockedAttempt, $event->failureClassification),
-                        occurredAtUtc: $nowUtc,
-                    );
-
-                    return [
-                        'processed' => false,
-                        'idempotent_replay' => false,
-                        'superseded_attempt' => true,
-                        'payment' => $lockedPayment->fresh(['attempts', 'events']),
-                        'subscription' => null,
-                    ];
-                }
-
-                $failed = $this->purchases->recordPaymentFailureLocked(
-                    businessId: (string) $lockedPayment->business_id,
-                    paymentId: (string) $lockedPayment->id,
-                    failureReason: $event->failureReason ?? 'Gateway webhook confirmed payment failure',
-                    nowUtc: $nowUtc,
-                    actorType: SubscriptionAuditLog::ACTOR_GATEWAY,
-                    actorId: $event->provider.'_WEBHOOK',
-                    externalReference: $event->externalTransactionId ?? $event->externalOrderId,
-                );
-
-                return [
-                    'processed' => true,
-                    'idempotent_replay' => false,
-                    'payment' => $failed->fresh(['attempts', 'events']),
-                    'subscription' => null,
-                ];
-            }
-
-            // Pending/intermediate webhook leaves payment INITIATED and logs an immutable payment event.
-            $this->ledger->recordPaymentEvent(
-                payment: $lockedPayment,
-                fromStatus: SubscriptionPayment::STATUS_INITIATED,
-                toStatus: SubscriptionPayment::STATUS_INITIATED,
-                actorType: SubscriptionAuditLog::ACTOR_GATEWAY,
-                actorId: $event->provider.'_WEBHOOK',
-                externalReference: $event->externalTransactionId ?? $event->externalOrderId,
-                reason: 'Gateway webhook reported pending status',
-                payload: [
-                    'gateway_attempt_id' => (string) $lockedAttempt->id,
-                    'attempt_number' => (int) $lockedAttempt->attempt_number,
-                    'superseded_attempt' => $isSuperseded,
-                ],
-                occurredAtUtc: $nowUtc,
+        if ($event->amountPaise !== null && (int) $event->amountPaise !== (int) $payment->amount_paise) {
+            throw new SubscriptionException(
+                'Webhook transaction amount mismatch.',
+                'WEBHOOK_AMOUNT_MISMATCH',
+                422
             );
+        }
 
-            return [
-                'processed' => true,
-                'idempotent_replay' => false,
-                'payment' => $lockedPayment->fresh(['attempts', 'events']),
-                'subscription' => null,
-            ];
-        }, $atUtc);
+        $reportedCurrency = strtoupper(trim((string) ($event->currency ?? '')));
+        if ($reportedCurrency !== '' && $reportedCurrency !== strtoupper(trim((string) $payment->currency))) {
+            throw new SubscriptionException(
+                'Webhook transaction currency mismatch.',
+                'WEBHOOK_CURRENCY_MISMATCH',
+                422
+            );
+        }
+    }
 
-        $this->throwIfConflictException($txResult);
+    private function tryClaimWebhookEvent(
+        string $provider,
+        string $gatewayEventId,
+        string $eventIdSource,
+        string $eventType,
+        string $externalOrderId,
+        ?string $externalTransactionId,
+        SubscriptionPayment $payment,
+        string $payloadSha256,
+        CarbonImmutable $nowUtc,
+    ): ?int {
+        try {
+            $record = GatewayWebhookEventRecord::create([
+                'gateway_provider' => $provider,
+                'gateway_event_id' => $gatewayEventId,
+                'event_id_source' => $eventIdSource,
+                'event_type' => $eventType,
+                'external_order_id' => $externalOrderId,
+                'external_transaction_id' => $externalTransactionId,
+                'subscription_payment_id' => (string) $payment->id,
+                'business_id' => (string) $payment->business_id,
+                'payload_sha256' => $payloadSha256,
+                'processing_status' => GatewayWebhookEventRecord::STATUS_PROCESSING,
+                'delivery_count' => 1,
+                'first_seen_at' => $nowUtc,
+                'last_seen_at' => $nowUtc,
+            ]);
 
-        return $txResult;
+            return (int) $record->id;
+        } catch (QueryException $e) {
+            if ($this->isUniqueConstraintViolation($e)) {
+                return null;
+            }
+
+            throw $e;
+        }
+    }
+
+    private function isUniqueConstraintViolation(QueryException $exception): bool
+    {
+        $sqlState = (string) ($exception->errorInfo[0] ?? $exception->getCode());
+        $driverCode = (int) ($exception->errorInfo[1] ?? 0);
+
+        return in_array($sqlState, ['23000', '23505'], true)
+            || in_array($driverCode, [1062, 19, 2067], true);
+    }
+
+    private function markWebhookEventFailed(
+        string $provider,
+        string $gatewayEventId,
+        ?int $claimedEventId,
+        Throwable $exception,
+    ): void {
+        $query = $claimedEventId !== null
+            ? GatewayWebhookEventRecord::query()->where('id', $claimedEventId)
+            : GatewayWebhookEventRecord::query()
+                ->where('gateway_provider', $provider)
+                ->where('gateway_event_id', $gatewayEventId);
+
+        $existing = $query->first();
+        if (! $existing || in_array((string) $existing->processing_status, [
+            GatewayWebhookEventRecord::STATUS_COMPLETED,
+            GatewayWebhookEventRecord::STATUS_CONFLICT,
+        ], true)) {
+            return;
+        }
+
+        $existing->processing_status = GatewayWebhookEventRecord::STATUS_FAILED;
+        $existing->http_status = $exception instanceof SubscriptionException ? $exception->statusCode : 500;
+        $existing->response_code = $exception instanceof SubscriptionException ? $exception->errorCode : 'WEBHOOK_PROCESSING_FAILED';
+        $existing->response_summary = substr($exception->getMessage(), 0, 255);
+        $existing->last_seen_at = CarbonImmutable::now('UTC');
+        $existing->save();
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function recordWebhookPayloadConflictLocked(
+        GatewayWebhookEventRecord $lockedEvent,
+        SubscriptionPayment $lockedPayment,
+        GatewayWebhookEvent $event,
+        string $incomingPayloadSha256,
+        CarbonImmutable $nowUtc,
+    ): array {
+        $conflicts = is_array($lockedEvent->conflict_payload) ? $lockedEvent->conflict_payload : [];
+        $conflicts[] = [
+            'incoming_event_type' => $event->eventType ?? $event->status,
+            'incoming_status' => $event->status,
+            'incoming_payload_sha256' => $incomingPayloadSha256,
+            'incoming_external_order_id' => $event->externalOrderId,
+            'incoming_external_transaction_id' => $event->externalTransactionId,
+            'incoming_amount_paise' => $event->amountPaise,
+            'incoming_currency' => $event->currency,
+            'detected_at' => $nowUtc->toIso8601String(),
+        ];
+        $lockedEvent->delivery_count = ((int) $lockedEvent->delivery_count) + 1;
+        $lockedEvent->last_seen_at = $nowUtc;
+        $lockedEvent->conflict_payload = $conflicts;
+        $lockedEvent->save();
+
+        $this->ledger->recordAudit(
+            businessId: (string) $lockedPayment->business_id,
+            eventType: 'WEBHOOK_EVENT_PAYLOAD_CONFLICT',
+            actorType: SubscriptionAuditLog::ACTOR_GATEWAY,
+            actorId: $event->provider.'_WEBHOOK',
+            businessSubscriptionId: $lockedPayment->business_subscription_id ? (string) $lockedPayment->business_subscription_id : null,
+            paymentId: (string) $lockedPayment->id,
+            reason: 'Webhook event ID reused with mismatched canonical payload hash; conflicting payload rejected',
+            previousState: [
+                'gateway_provider' => (string) $lockedEvent->gateway_provider,
+                'gateway_event_id' => (string) $lockedEvent->gateway_event_id,
+                'payload_sha256' => (string) $lockedEvent->payload_sha256,
+                'processing_status' => (string) $lockedEvent->processing_status,
+            ],
+            newState: [
+                'incoming_payload_sha256' => $incomingPayloadSha256,
+                'incoming_status' => $event->status,
+                'incoming_external_transaction_id' => $event->externalTransactionId,
+                'incoming_amount_paise' => $event->amountPaise,
+            ],
+            occurredAtUtc: $nowUtc,
+        );
+
+        return [
+            '__conflict_exception' => [
+                'message' => 'Webhook event ID already exists with a different payload hash.',
+                'code' => 'WEBHOOK_EVENT_PAYLOAD_CONFLICT',
+                'status' => 409,
+                'details' => [
+                    'gateway_provider' => (string) $lockedEvent->gateway_provider,
+                    'gateway_event_id' => (string) $lockedEvent->gateway_event_id,
+                    'expected_payload_sha256' => (string) $lockedEvent->payload_sha256,
+                    'incoming_payload_sha256' => $incomingPayloadSha256,
+                ],
+            ],
+        ];
     }
 
     /**

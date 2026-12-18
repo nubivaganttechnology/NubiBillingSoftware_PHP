@@ -23,6 +23,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\URL;
 
 class CustomerSubscriptionController extends Controller
 {
@@ -185,10 +186,21 @@ class CustomerSubscriptionController extends Controller
 
         /** @var SubscriptionPayment $payment */
         $payment = $result['payment'];
+        $checkout = $result['checkout'] ?? null;
+
+        if (is_array($checkout)
+            && strtoupper((string) ($checkout['gateway'] ?? '')) === 'RAZORPAY'
+            && trim((string) ($checkout['order_id'] ?? '')) !== '') {
+            $checkout['checkout_url'] = URL::temporarySignedRoute(
+                'subscription.checkout.show',
+                now()->addHours(2),
+                ['paymentId' => (string) $payment->id]
+            );
+        }
 
         return ApiResponse::success([
             'payment' => $this->serializePayment($payment),
-            'checkout' => $result['checkout'],
+            'checkout' => $checkout,
             'fallback_used' => (bool) ($result['fallback_used'] ?? false),
             'idempotent_replay' => (bool) ($result['idempotent_replay'] ?? false),
             'subscription' => isset($result['subscription']) && $result['subscription'] instanceof BusinessSubscription

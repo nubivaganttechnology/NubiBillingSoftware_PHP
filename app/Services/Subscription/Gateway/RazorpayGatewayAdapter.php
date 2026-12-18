@@ -3,6 +3,7 @@
 namespace App\Services\Subscription\Gateway;
 
 use App\Exceptions\SubscriptionException;
+use App\Models\GatewayWebhookEvent as GatewayWebhookEventRecord;
 use App\Models\PaymentGatewayConfig;
 use App\Models\SubscriptionPayment;
 use App\Models\SubscriptionPaymentAttempt;
@@ -329,7 +330,11 @@ class RazorpayGatewayAdapter implements PaymentGatewayInterface
         return hash_equals($expected, $signature);
     }
 
-    public function parseWebhookPayload(array $payload): GatewayWebhookEvent
+    /**
+     * @param  array<string, mixed>  $payload
+     * @param  array<string, string|array<int, string>|null>  $headers
+     */
+    public function parseWebhookPayload(array $payload, array $headers = []): GatewayWebhookEvent
     {
         $eventName = strtolower((string) ($payload['event'] ?? ''));
         $paymentEntity = $payload['payload']['payment']['entity'] ?? $payload['payment'] ?? [];
@@ -379,6 +384,31 @@ class RazorpayGatewayAdapter implements PaymentGatewayInterface
             ? strtoupper(trim($rawCurrency))
             : null;
 
+        // Extract genuine Razorpay delivery/event identity without falling back to payment/order IDs.
+        $headerEventId = trim((string) ($this->extractHeader($headers, 'x-razorpay-event-id') ?? ''));
+        $explicitPayloadEventId = isset($payload['event_id']) && is_string($payload['event_id'])
+            ? trim($payload['event_id'])
+            : '';
+        if ($explicitPayloadEventId === ''
+            && (($payload['entity'] ?? null) === 'event' || str_starts_with((string) ($payload['id'] ?? ''), 'evt_'))) {
+            $explicitPayloadEventId = trim((string) ($payload['id'] ?? ''));
+        }
+
+        $gatewayEventId = $headerEventId !== ''
+            ? $headerEventId
+            : ($explicitPayloadEventId !== '' ? $explicitPayloadEventId : null);
+        $eventIdSource = $headerEventId !== ''
+            ? GatewayWebhookEventRecord::SOURCE_PROVIDER_HEADER
+            : ($explicitPayloadEventId !== '' ? GatewayWebhookEventRecord::SOURCE_PROVIDER_PAYLOAD : null);
+
+        if ($gatewayEventId !== null && strlen($gatewayEventId) > 191) {
+            throw new SubscriptionException(
+                'Webhook event identifier exceeds supported maximum length.',
+                'INVALID_WEBHOOK_EVENT_ID',
+                422
+            );
+        }
+
         return new GatewayWebhookEvent(
             provider: $this->provider(),
             status: $normalizedStatus,
@@ -394,6 +424,9 @@ class RazorpayGatewayAdapter implements PaymentGatewayInterface
                 : null,
             failureReason: $errorReason !== '' ? $errorReason : null,
             rawPayload: $payload,
+            gatewayEventId: $gatewayEventId,
+            eventIdSource: $eventIdSource,
+            eventType: $eventName !== '' ? $eventName : $normalizedStatus,
         );
     }
 

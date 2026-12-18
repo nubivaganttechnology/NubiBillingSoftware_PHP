@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Api\V1\SuperAdminMasterDataController;
+use App\Http\Controllers\Web\SubscriptionCheckoutController;
 use Illuminate\Support\Facades\Route;
 
 Route::get('/', function () {
@@ -11,6 +12,13 @@ Route::get('/', function () {
         'health' => '/up',
     ]);
 });
+
+Route::get('/checkout/subscriptions/{paymentId}', [SubscriptionCheckoutController::class, 'show'])
+    ->middleware('signed')
+    ->name('subscription.checkout.show');
+Route::post('/checkout/subscriptions/{paymentId}/complete', [SubscriptionCheckoutController::class, 'complete'])
+    ->middleware('signed')
+    ->name('subscription.checkout.complete');
 
 // Resilient routes for Super Admin / Master Data without /api/v1 prefix
 Route::middleware(['api', 'auth:sanctum', 'active', 'admin'])->prefix('super-admin')->group(function () {
@@ -68,4 +76,3 @@ Route::middleware(['api', 'auth:sanctum', 'active', 'admin'])->prefix('super-adm
     Route::put('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'updateProductVariant']);
     Route::delete('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'destroyProductVariant']);
 });
-

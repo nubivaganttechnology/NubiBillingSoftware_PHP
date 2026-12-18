@@ -19,9 +19,16 @@ class PaymentWebhookController extends Controller
 
     public function handle(Request $request, string $gateway): JsonResponse
     {
+        $rawBody = (string) $request->getContent();
+        if ($rawBody === ''
+            && str_contains(strtolower((string) $request->header('content-type', '')), 'application/x-www-form-urlencoded')
+            && $request->request->all() !== []) {
+            $rawBody = http_build_query($request->request->all(), '', '&', PHP_QUERY_RFC3986);
+        }
+
         $result = $this->orchestrator->handleWebhook(
             provider: $gateway,
-            rawBody: (string) $request->getContent(),
+            rawBody: $rawBody,
             headers: $request->headers->all(),
         );
 
