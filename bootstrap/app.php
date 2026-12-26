@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Middleware\CheckAppMaintenance;
+use App\Http\Middleware\EnforceRequestGuards;
 use App\Http\Middleware\EnsureAdmin;
 use App\Http\Middleware\EnsurePermission;
 use App\Http\Middleware\EnsurePlatformSuperUser;
@@ -31,6 +32,8 @@ return Application::configure(basePath: dirname(__DIR__))
     )
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->trustProxies(at: '*');
+        $middleware->append(EnforceRequestGuards::class);
+
         $middleware->api(prepend: [
             SecurityHeaders::class,
             CheckAppMaintenance::class,
@@ -102,7 +105,7 @@ return Application::configure(basePath: dirname(__DIR__))
                     429,
                     null,
                     'THROTTLED'
-                );
+                )->withHeaders($e->getHeaders());
             }
 
             if ($e instanceof HttpExceptionInterface) {

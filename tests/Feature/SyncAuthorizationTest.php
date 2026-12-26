@@ -1026,4 +1026,568 @@ class SyncAuthorizationTest extends TestCase
 
         $this->asOwner()->getJson('/api/v1/storage/locations/LOC-CENTRAL')->assertOk();
     }
+
+    public function test_staff_cannot_escalate_self_or_other_employee_permissions_roles_outlets_or_revocations_via_sync(): void
+    {
+        $this->createExtendedSyncTables();
+        $this->seedPermissionCatalog([
+            'sales', 'sales.create', 'sales.view', 'billing', 'employee.read', 'employee.update',
+            'staff.view', 'staff.manage', 'staff', 'expenses.create', 'expenses',
+        ]);
+        $this->seedRole('ROLE_CASHIER', 'Cashier', ['sales', 'billing']);
+        $this->seedRole('ROLE_MANAGER', 'Manager', ['staff.manage', 'staff', 'sales', 'billing']);
+
+        $staffUser = $this->seedStaffUserWithEmployee('STAFF-ESC-1', 'EMP-ESC-1', 'BUS-1', 'OUT-1', [
+            'roleIds' => ['ROLE_CASHIER'],
+            'permissionIds' => ['sales'],
+            'revoked_permission_ids' => ['staff.manage'],
+            'salary' => 45000,
+        ]);
+        $coworkerUser = $this->seedStaffUserWithEmployee('STAFF-COW-1', 'EMP-COW-1', 'BUS-1', 'OUT-1', [
+            'roleIds' => ['ROLE_CASHIER'],
+            'permissionIds' => ['sales'],
+            'bankAccountNumber' => 'ACCT-SECRET-99',
+        ]);
+        $managerUser = $this->seedStaffUserWithEmployee('STAFF-MGR-1', 'EMP-MGR-1', 'BUS-1', 'OUT-1', [
+            'roleIds' => ['ROLE_MANAGER'],
+            'permissionIds' => ['staff.manage'],
+        ]);
+
+        // 1. Staff cannot modify their own permissionIds via commit or createDocument
+        $this->actingAs($staffUser, 'sanctum')->postJson('/api/v1/sync/commit', [
+            'writes' => [[
+                'update' => [
+                    'name' => 'projects/local/databases/(default)/documents/employees/EMP-ESC-1',
+                    'fields' => SyncController::encodeFields([
+                        'businessId' => 'BUS-1',
+                        'permissionIds' => ['*', 'staff.manage'],
+                    ]),
+                ],
+            ]],
+        ])->assertForbidden();
+
+        $this->actingAs($staffUser, 'sanctum')->postJson('/api/v1/sync/documents/employees/EMP-ESC-1', [
+            'fields' => SyncController::encodeFields([
+                'businessId' => 'BUS-1',
+                'permissionIds' => ['staff.manage'],
+            ]),
+        ])->assertForbidden();
+
+        // 2 & 3 & 4 & 5. Manager (even with staff.manage) cannot modify another employee's permissions, roles, outlets, or revocations via Sync
+        foreach ([
+            ['permissionIds' => ['*']],
+            ['roleIds' => ['ROLE_MANAGER']],
+            ['roleId' => 'ROLE_MANAGER'],
+            ['outletIds' => ['OUT-1', 'OUT-1B']],
+            ['revoked_permission_ids' => []],
+        ] as $escalationPayload) {
+            $fields = array_merge(['businessId' => 'BUS-1'], $escalationPayload);
+            $this->actingAs($managerUser, 'sanctum')->postJson('/api/v1/sync/commit', [
+                'writes' => [[
+                    'update' => [
+                        'name' => 'projects/local/databases/(default)/documents/employees/EMP-ESC-1',
+                        'fields' => SyncController::encodeFields($fields),
+                    ],
+                ]],
+            ])->assertForbidden();
+
+            $this->actingAs($managerUser, 'sanctum')->postJson('/api/v1/sync/documents/employees/EMP-ESC-1', [
+                'fields' => SyncController::encodeFields($fields),
+            ])->assertForbidden();
+        }
+
+        // Manager also cannot clear their own revoked permissions or create a new employee via Sync
+        $this->actingAs($managerUser, 'sanctum')->postJson('/api/v1/sync/commit', [
+            'writes' => [[
+                'update' => [
+                    'name' => 'projects/local/databases/(default)/documents/employees/EMP-MGR-1',
+                    'fields' => SyncController::encodeFields([
+                        'businessId' => 'BUS-1',
+                        'name' => 'Self Rename',
+                    ]),
+                ],
+            ]],
+        ])->assertForbidden();
+
+        $this->actingAs($managerUser, 'sanctum')->postJson('/api/v1/sync/documents/employees/EMP-NEW-BY-SYNC', [
+            'fields' => SyncController::encodeFields([
+                'businessId' => 'BUS-1',
+                'name' => 'Bypass Employee',
+            ]),
+        ])->assertForbidden();
+
+        // 6. Nested / alternate payloads cannot smuggle authorization fields
+        $this->actingAs($managerUser, 'sanctum')->postJson('/api/v1/sync/commit', [
+            'writes' => [[
+                'update' => [
+                    'name' => 'projects/local/databases/(default)/documents/employees/EMP-ESC-1',
+                    'fields' => [
+                        'businessId' => ['stringValue' => 'BUS-1'],
+                        'nested' => [
+                            'mapValue' => [
+                                'fields' => [
+                                    'permission_ids' => ['arrayValue' => ['values' => [['stringValue' => 'staff.manage']]]],
+                                ],
+                            ],
+                        ],
+                    ],
+                ],
+            ]],
+        ])->assertForbidden();
+
+        $this->actingAs($managerUser, 'sanctum')->postJson('/api/v1/sync/documents/employees/EMP-ESC-1', [
+            'fields' => [
+                'businessId' => 'BUS-1',
+                'revokedPermissionIds' => [],
+            ],
+        ])->assertForbidden();
+
+        // Confirm EMP-ESC-1 payload remains intact after all denied escalation attempts
+        $storedEmp = json_decode((string) DB::table('employees')->where('id', 'EMP-ESC-1')->value('payload'), true);
+        $this->assertSame(['staff.manage'], $storedEmp['fields']['revoked_permission_ids'] ?? null);
+
+        // 7. Existing owner & authorized manager employee-management workflows still work via EmployeeController
+        $this->asOwner()->postJson('/api/v1/employees', [
+            'name' => 'Owner Managed Employee',
+            'mobile' => '9876500001',
+            'loginEnabled' => false,
+            'roleIds' => ['ROLE_CASHIER'],
+            'permissionIds' => ['sales'],
+            'businessIds' => ['BUS-1'],
+            'outletIds' => ['OUT-1'],
+        ])->assertCreated();
+
+        $this->asOwner()->putJson('/api/v1/employees/EMP-ESC-1', [
+            'name' => 'Updated By Owner',
+            'roleIds' => ['ROLE_CASHIER'],
+            'permissionIds' => ['sales'],
+        ])->assertOk();
+
+        $this->actingAs($managerUser, 'sanctum')->putJson('/api/v1/employees/EMP-ESC-1', [
+            'business_id' => 'BUS-1',
+            'outlet_id' => 'OUT-1',
+            'name' => 'Updated By Manager',
+            'roleIds' => ['ROLE_CASHIER'],
+            'permissionIds' => ['sales'],
+        ])->assertOk();
+
+        // Ordinary staff without staff.view reads only own employee record in runQuery/delta, gets 403 on coworker getDocument, and sensitive salary/bank fields are stripped
+        $this->actingAs($staffUser, 'sanctum')->getJson('/api/v1/sync/documents/employees/EMP-COW-1')->assertForbidden();
+        $ownDoc = $this->actingAs($staffUser, 'sanctum')->getJson('/api/v1/sync/documents/employees/EMP-ESC-1')->assertOk();
+        $this->assertArrayNotHasKey('salary', $ownDoc->json('fields') ?? []);
+
+        $empQuery = $this->actingAs($staffUser, 'sanctum')->postJson('/api/v1/sync/documents:runQuery', [
+            'structuredQuery' => ['from' => [['collectionId' => 'employees']]],
+        ])->assertOk();
+        $empIds = array_map(
+            fn (array $item): string => basename($item['document']['name']),
+            array_values(array_filter($empQuery->json(), fn (array $item): bool => isset($item['document']))),
+        );
+        $this->assertSame(['EMP-ESC-1'], $empIds);
+        $this->assertArrayNotHasKey('salary', $empQuery->json('0.document.fields') ?? []);
+
+        // Owner still reads all business employees including EMP-COW-1
+        $this->asOwner()->getJson('/api/v1/sync/documents/employees/EMP-COW-1')->assertOk();
+        $this->assertNotNull($coworkerUser);
+    }
+
+    public function test_sync_allow_list_blocks_unknown_system_security_and_complaint_tables(): void
+    {
+        $this->createExtendedSyncTables();
+        $this->seedPermissionCatalog(['sales', 'billing']);
+        $this->seedRole('ROLE_CASHIER', 'Cashier', ['sales', 'billing']);
+        $staff = $this->seedStaffUserWithEmployee('STAFF-ALLOW-1', 'EMP-ALLOW-1', 'BUS-1', 'OUT-1', [
+            'roleIds' => ['ROLE_CASHIER'],
+            'permissionIds' => ['sales'],
+        ]);
+
+        DB::table('migrations')->insert(['migration' => '2026_01_01_test', 'batch' => 1]);
+        DB::table('user_complaints')->insert([
+            'id' => 'CMP-1',
+            'business_id' => 'BUS-1',
+            'user_id' => 'OWNER-1',
+            'status' => 'OPEN',
+            'is_deleted' => 0,
+            'payload' => json_encode(['fields' => ['subject' => 'Secret complaint']]),
+        ]);
+
+        // 8. Unknown collection names are rejected
+        $this->asOwner()->postJson('/api/v1/sync/commit', [
+            'writes' => [[
+                'update' => [
+                    'name' => 'projects/local/databases/(default)/documents/nonexistent_table/ID-1',
+                    'fields' => SyncController::encodeFields(['businessId' => 'BUS-1']),
+                ],
+            ]],
+        ])->assertStatus(422);
+        $this->asOwner()->postJson('/api/v1/sync/documents/nonexistent_table/ID-1', [
+            'fields' => SyncController::encodeFields(['businessId' => 'BUS-1']),
+        ])->assertNotFound();
+        $this->asOwner()->getJson('/api/v1/sync/documents/nonexistent_table/ID-1')->assertNotFound();
+        $this->asOwner()->postJson('/api/v1/sync/documents:runQuery', [
+            'structuredQuery' => ['from' => [['collectionId' => 'nonexistent_table']]],
+        ])->assertNotFound();
+
+        // 9 & 11. System/security tables and user_complaints are inaccessible via Sync (both read & write)
+        foreach (['migrations', 'cache', 'personal_access_tokens', 'license_signing_keys', 'payment_gateway_configs', 'audit_logs', 'sync_dead_letter_queue', 'gateway_webhook_events', 'user_complaints'] as $blockedCollection) {
+            $this->actingAs($staff, 'sanctum')->getJson("/api/v1/sync/documents/{$blockedCollection}/CMP-1")->assertForbidden();
+            $this->actingAs($staff, 'sanctum')->postJson('/api/v1/sync/documents:runQuery', [
+                'structuredQuery' => ['from' => [['collectionId' => $blockedCollection]]],
+            ])->assertForbidden();
+            $this->actingAs($staff, 'sanctum')->postJson("/api/v1/sync/documents/{$blockedCollection}/TEST-1", [
+                'fields' => SyncController::encodeFields(['businessId' => 'BUS-1']),
+            ])->assertForbidden();
+            $this->actingAs($staff, 'sanctum')->postJson('/api/v1/sync/commit', [
+                'writes' => [[
+                    'update' => [
+                        'name' => "projects/local/databases/(default)/documents/{$blockedCollection}/TEST-1",
+                        'fields' => SyncController::encodeFields(['businessId' => 'BUS-1']),
+                    ],
+                ]],
+            ])->assertForbidden();
+        }
+    }
+
+    public function test_sync_enforces_module_permissions_role_restrictions_and_missing_record_delete_auth(): void
+    {
+        $this->createExtendedSyncTables();
+        $this->seedPermissionCatalog([
+            'sales', 'sales.create', 'sales.view', 'sales.delete', 'billing',
+            'purchase', 'purchase.create', 'expenses', 'expenses.create',
+            'salary.view', 'SALARY_VIEW', 'SALARY_MANAGE', 'staff_salary', 'settings.edit', 'reports',
+        ]);
+        $this->seedRole('ROLE_REPORTS_VIEWER', 'Reports Viewer', ['reports', 'sales.view', 'expenses.view']);
+        $this->seedRole('ROLE_BILLING_STAFF', 'Billing Staff', ['billing', 'sales']);
+        $this->seedRole('ROLE_ACCOUNTANT', 'Accountant', ['expenses', 'financial', 'purchase']);
+        $this->seedRole('ROLE_SALES_ONLY', 'Sales Clerk', ['sales.create']);
+
+        $reportsViewer = $this->seedStaffUserWithEmployee('STAFF-RV-1', 'EMP-RV-1', 'BUS-1', 'OUT-1', [
+            'roleIds' => ['ROLE_REPORTS_VIEWER'],
+            'permissionIds' => ['reports', 'sales.view'],
+        ]);
+        $billingStaff = $this->seedStaffUserWithEmployee('STAFF-BS-1', 'EMP-BS-1', 'BUS-1', 'OUT-1', [
+            'roleIds' => ['ROLE_BILLING_STAFF'],
+            'permissionIds' => ['billing', 'sales'],
+        ]);
+        $accountant = $this->seedStaffUserWithEmployee('STAFF-ACC-1', 'EMP-ACC-1', 'BUS-1', 'OUT-1', [
+            'roleIds' => ['ROLE_ACCOUNTANT'],
+            'permissionIds' => ['expenses', 'purchase'],
+        ]);
+        $salesClerk = $this->seedStaffUserWithEmployee('STAFF-SC-1', 'EMP-SC-1', 'BUS-1', 'OUT-1', [
+            'roleIds' => ['ROLE_SALES_ONLY'],
+            'permissionIds' => ['sales.create'],
+        ]);
+
+        // Seed records for delete/read/isolation checks
+        DB::table('invoices')->insert([
+            [
+                'id' => 'INV-BUS1-1',
+                'business_id' => 'BUS-1',
+                'outlet_id' => 'OUT-1',
+                'status' => 'FINAL',
+                'is_deleted' => 0,
+                'payload' => json_encode(['fields' => ['businessId' => 'BUS-1', 'outletId' => 'OUT-1']]),
+            ],
+            [
+                'id' => 'INV-BUS2-1',
+                'business_id' => 'BUS-2',
+                'outlet_id' => 'OUT-2',
+                'status' => 'FINAL',
+                'is_deleted' => 0,
+                'payload' => json_encode(['fields' => ['businessId' => 'BUS-2', 'outletId' => 'OUT-2']]),
+            ],
+        ]);
+        DB::table('purchases')->insert([
+            'id' => 'PUR-BUS1-1',
+            'business_id' => 'BUS-1',
+            'outlet_id' => 'OUT-1',
+            'status' => 'ACTIVE',
+            'is_deleted' => 0,
+            'payload' => json_encode(['fields' => ['businessId' => 'BUS-1', 'outletId' => 'OUT-1']]),
+        ]);
+
+        // 13. Reports Viewer cannot write any operational collection, but can read invoices
+        $this->actingAs($reportsViewer, 'sanctum')->postJson('/api/v1/sync/documents:runQuery', [
+            'structuredQuery' => ['from' => [['collectionId' => 'invoices']]],
+        ])->assertOk();
+        $this->actingAs($reportsViewer, 'sanctum')->postJson('/api/v1/sync/commit', [
+            'writes' => [[
+                'update' => [
+                    'name' => 'projects/local/databases/(default)/documents/invoices/INV-RV-TRY',
+                    'fields' => SyncController::encodeFields(['businessId' => 'BUS-1', 'outletId' => 'OUT-1']),
+                ],
+            ]],
+        ])->assertForbidden();
+
+        // 14. Billing Staff cannot read/write purchases or expenses, but CAN sync invoices
+        $this->actingAs($billingStaff, 'sanctum')->getJson('/api/v1/sync/documents/purchases/PUR-BUS1-1')->assertForbidden();
+        $this->actingAs($billingStaff, 'sanctum')->postJson('/api/v1/sync/commit', [
+            'writes' => [[
+                'update' => [
+                    'name' => 'projects/local/databases/(default)/documents/purchases/PUR-BS-TRY',
+                    'fields' => SyncController::encodeFields(['businessId' => 'BUS-1', 'outletId' => 'OUT-1']),
+                ],
+            ]],
+        ])->assertForbidden();
+        $this->actingAs($billingStaff, 'sanctum')->postJson('/api/v1/sync/commit', [
+            'writes' => [[
+                'update' => [
+                    'name' => 'projects/local/databases/(default)/documents/invoices/INV-BS-OK',
+                    'fields' => SyncController::encodeFields(['businessId' => 'BUS-1', 'outletId' => 'OUT-1']),
+                ],
+            ]],
+        ])->assertOk();
+
+        // 15. Accountant cannot write invoices or business_settings via Sync, but CAN write expenses
+        $this->actingAs($accountant, 'sanctum')->postJson('/api/v1/sync/commit', [
+            'writes' => [[
+                'update' => [
+                    'name' => 'projects/local/databases/(default)/documents/invoices/INV-ACC-TRY',
+                    'fields' => SyncController::encodeFields(['businessId' => 'BUS-1', 'outletId' => 'OUT-1']),
+                ],
+            ]],
+        ])->assertForbidden();
+        $this->actingAs($accountant, 'sanctum')->postJson('/api/v1/sync/commit', [
+            'writes' => [[
+                'update' => [
+                    'name' => 'projects/local/databases/(default)/documents/business_settings/SET-ACC-TRY',
+                    'fields' => SyncController::encodeFields(['businessId' => 'BUS-1']),
+                ],
+            ]],
+        ])->assertForbidden();
+        $this->actingAs($accountant, 'sanctum')->postJson('/api/v1/sync/commit', [
+            'writes' => [[
+                'update' => [
+                    'name' => 'projects/local/databases/(default)/documents/expenses/EXP-ACC-OK',
+                    'fields' => SyncController::encodeFields(['businessId' => 'BUS-1', 'outletId' => 'OUT-1']),
+                ],
+            ]],
+        ])->assertOk();
+
+        // 12 & 18. Staff with only sales.create cannot write salary_profiles or delete missing/existing invoices
+        $this->actingAs($salesClerk, 'sanctum')->postJson('/api/v1/sync/commit', [
+            'writes' => [[
+                'update' => [
+                    'name' => 'projects/local/databases/(default)/documents/salary_profiles/SAL-TRY',
+                    'fields' => SyncController::encodeFields(['businessId' => 'BUS-1']),
+                ],
+            ]],
+        ])->assertForbidden();
+        $this->actingAs($salesClerk, 'sanctum')->postJson('/api/v1/sync/commit', [
+            'writes' => [['delete' => 'projects/local/databases/(default)/documents/invoices/DOES-NOT-EXIST']],
+        ])->assertForbidden();
+
+        // 16 & 17. Cross-business & cross-outlet isolation remain intact
+        $this->actingAs($billingStaff, 'sanctum')->postJson('/api/v1/sync/commit', [
+            'writes' => [[
+                'update' => [
+                    'name' => 'projects/local/databases/(default)/documents/invoices/INV-CROSS-BIZ',
+                    'fields' => SyncController::encodeFields(['businessId' => 'BUS-2', 'outletId' => 'OUT-2']),
+                ],
+            ]],
+        ])->assertForbidden();
+        $this->actingAs($billingStaff, 'sanctum')->postJson('/api/v1/sync/commit', [
+            'writes' => [[
+                'update' => [
+                    'name' => 'projects/local/databases/(default)/documents/invoices/INV-CROSS-OUT',
+                    'fields' => SyncController::encodeFields(['businessId' => 'BUS-1', 'outletId' => 'OUT-2']),
+                ],
+            ]],
+        ])->assertForbidden();
+
+        // Authorized owner soft-deleting an existing record succeeds; deleting a nonexistent record returns 404
+        $this->asOwner()->postJson('/api/v1/sync/commit', [
+            'writes' => [['delete' => 'projects/local/databases/(default)/documents/invoices/INV-BUS1-1']],
+        ])->assertOk();
+        $this->assertSame(1, (int) DB::table('invoices')->where('id', 'INV-BUS1-1')->value('is_deleted'));
+        $this->asOwner()->postJson('/api/v1/sync/commit', [
+            'writes' => [['delete' => 'projects/local/databases/(default)/documents/invoices/NON-EXISTENT-999']],
+        ])->assertNotFound();
+
+        // 19 & 20. Authorized offline POS sync collections work & runQuery preserves invalid-fieldPath rejection
+        $this->asOwner()->postJson('/api/v1/sync/commit', [
+            'writes' => [
+                [
+                    'update' => [
+                        'name' => 'projects/local/databases/(default)/documents/customers/CUST-POS-1',
+                        'fields' => SyncController::encodeFields(['businessId' => 'BUS-1', 'name' => 'Walk-in']),
+                    ],
+                ],
+                [
+                    'update' => [
+                        'name' => 'projects/local/databases/(default)/documents/quotations/QUO-POS-1',
+                        'fields' => SyncController::encodeFields(['businessId' => 'BUS-1', 'outletId' => 'OUT-1']),
+                    ],
+                ],
+            ],
+        ])->assertOk();
+        $deltaOk = $this->actingAs($billingStaff, 'sanctum')->postJson('/api/v1/sync/delta', [
+            'business_id' => 'BUS-1',
+        ])->assertOk();
+        $this->assertArrayHasKey('invoices', $deltaOk->json('changes') ?? []);
+        $this->assertArrayNotHasKey('purchases', $deltaOk->json('changes') ?? []);
+
+        $this->asOwner()->postJson('/api/v1/sync/documents:runQuery', [
+            'structuredQuery' => [
+                'from' => [['collectionId' => 'product_categories']],
+                'where' => [
+                    'fieldFilter' => [
+                        'field' => ['fieldPath' => 'bad;drop table'],
+                        'op' => 'EQUAL',
+                        'value' => ['stringValue' => 'x'],
+                    ],
+                ],
+            ],
+        ])->assertStatus(422);
+    }
+
+    private function createExtendedSyncTables(): void
+    {
+        if (Schema::hasTable('users')) {
+            Schema::table('users', function (Blueprint $table): void {
+                if (! Schema::hasColumn('users', 'name')) {
+                    $table->string('name')->nullable();
+                }
+                if (! Schema::hasColumn('users', 'email')) {
+                    $table->string('email')->nullable();
+                }
+                if (! Schema::hasColumn('users', 'phone')) {
+                    $table->string('phone')->nullable();
+                }
+                if (! Schema::hasColumn('users', 'activated_at')) {
+                    $table->timestamp('activated_at')->nullable();
+                }
+                if (! Schema::hasColumn('users', 'email_verified_at')) {
+                    $table->timestamp('email_verified_at')->nullable();
+                }
+                if (! Schema::hasColumn('users', 'deleted_at')) {
+                    $table->timestamp('deleted_at')->nullable();
+                }
+            });
+        }
+        if (! Schema::hasTable('employees')) {
+            Schema::create('employees', function (Blueprint $table): void {
+                $table->string('id')->primary();
+                $table->string('document_path')->nullable();
+                $table->string('business_id')->nullable();
+                $table->string('outlet_id')->nullable();
+                $table->string('tenant_id')->nullable();
+                $table->string('status')->default('active');
+                $table->tinyInteger('is_deleted')->default(0);
+                $table->json('payload')->nullable();
+                $table->timestamps();
+            });
+        }
+        foreach (['roles', 'permissions'] as $aclTable) {
+            if (! Schema::hasTable($aclTable)) {
+                Schema::create($aclTable, function (Blueprint $table): void {
+                    $table->string('id')->primary();
+                    $table->string('business_id')->nullable();
+                    $table->string('scope_type')->default('SYSTEM');
+                    $table->string('status')->default('active');
+                    $table->tinyInteger('is_deleted')->default(0);
+                    $table->json('payload')->nullable();
+                    $table->timestamps();
+                });
+            }
+        }
+        foreach (['invoices', 'purchases', 'expenses', 'salary_profiles', 'business_settings', 'customers', 'quotations'] as $docTable) {
+            if (! Schema::hasTable($docTable)) {
+                Schema::create($docTable, function (Blueprint $table): void {
+                    $table->string('id')->primary();
+                    $table->string('document_path')->nullable();
+                    $table->string('business_id')->nullable();
+                    $table->string('outlet_id')->nullable();
+                    $table->string('tenant_id')->nullable();
+                    $table->string('status')->default('ACTIVE');
+                    $table->tinyInteger('is_deleted')->default(0);
+                    $table->json('payload')->nullable();
+                    $table->timestamps();
+                });
+            }
+        }
+        if (! Schema::hasTable('migrations')) {
+            Schema::create('migrations', function (Blueprint $table): void {
+                $table->increments('id');
+                $table->string('migration');
+                $table->integer('batch');
+            });
+        }
+        if (! Schema::hasTable('user_complaints')) {
+            Schema::create('user_complaints', function (Blueprint $table): void {
+                $table->string('id')->primary();
+                $table->string('business_id')->nullable();
+                $table->string('user_id')->nullable();
+                $table->string('status')->default('OPEN');
+                $table->tinyInteger('is_deleted')->default(0);
+                $table->json('payload')->nullable();
+                $table->timestamps();
+            });
+        }
+    }
+
+    /** @param list<string> $permissionIds */
+    private function seedPermissionCatalog(array $permissionIds): void
+    {
+        foreach ($permissionIds as $perm) {
+            DB::table('permissions')->updateOrInsert(
+                ['id' => $perm],
+                [
+                    'scope_type' => 'SYSTEM',
+                    'status' => 'active',
+                    'is_deleted' => 0,
+                    'payload' => json_encode(['fields' => ['permissionId' => $perm, 'status' => 'active']]),
+                ]
+            );
+        }
+    }
+
+    /** @param list<string> $permissions */
+    private function seedRole(string $id, string $name, array $permissions): void
+    {
+        DB::table('roles')->updateOrInsert(
+            ['id' => $id],
+            [
+                'scope_type' => 'SYSTEM',
+                'status' => 'active',
+                'is_deleted' => 0,
+                'payload' => json_encode(['fields' => ['roleId' => $id, 'roleName' => $name, 'isActive' => true, 'permissions' => $permissions]]),
+            ]
+        );
+    }
+
+    /** @param array<string, mixed> $extraFields */
+    private function seedStaffUserWithEmployee(string $userId, string $employeeId, string $businessId, string $outletId, array $extraFields): User
+    {
+        DB::table('users')->updateOrInsert(
+            ['id' => $userId],
+            ['business_id' => $businessId, 'role' => 'STAFF', 'status' => 'ACTIVE', 'is_deleted' => 0]
+        );
+
+        DB::table('employees')->updateOrInsert(
+            ['id' => $employeeId],
+            [
+                'business_id' => $businessId,
+                'outlet_id' => $outletId,
+                'status' => 'active',
+                'is_deleted' => 0,
+                'payload' => json_encode(['fields' => array_merge([
+                    'uid' => $userId,
+                    'ownerUid' => 'OWNER-1',
+                    'businessId' => $businessId,
+                    'businessIds' => [$businessId],
+                    'outletId' => $outletId,
+                    'outletIds' => [$outletId],
+                    'status' => 'active',
+                ], $extraFields)]),
+            ]
+        );
+
+        return (new User)->forceFill([
+            'id' => $userId,
+            'role' => 'STAFF',
+            'status' => 'ACTIVE',
+            'business_id' => $businessId,
+        ]);
+    }
 }

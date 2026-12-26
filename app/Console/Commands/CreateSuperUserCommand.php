@@ -3,8 +3,8 @@
 namespace App\Console\Commands;
 
 use App\Models\User;
+use App\Services\PasswordSecurityService;
 use Illuminate\Console\Command;
-use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 
 class CreateSuperUserCommand extends Command
@@ -64,7 +64,7 @@ class CreateSuperUserCommand extends Command
         $user->name = $name ?: 'Super Administrator';
         $user->phone = $phone ?: '9999999999';
         if (! empty($password)) {
-            $user->password = Hash::make($password);
+            $user->password = app(PasswordSecurityService::class)->hash((string) $password);
         }
         $user->role = 'SUPER_ADMIN';
         $user->status = 'ACTIVE';

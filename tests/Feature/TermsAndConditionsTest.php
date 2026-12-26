@@ -128,7 +128,7 @@ class TermsAndConditionsTest extends TestCase
             'address' => '123 Market Road, Jaipur',
             'password' => 'Secret123',
             'password_confirmation' => 'Secret123',
-            'aadhaar_file' => UploadedFile::fake()->create('aadhaar.pdf', 200, 'application/pdf'),
+            'voter_file' => UploadedFile::fake()->create('voter.pdf', 200, 'application/pdf'),
             'pan_file' => UploadedFile::fake()->image('pan.jpg'),
         ], $overrides);
     }

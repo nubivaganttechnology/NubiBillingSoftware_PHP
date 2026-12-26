@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Jobs\SendFcmNotificationJob;
 use App\Services\EmployeePermissionService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -359,6 +360,21 @@ class AttendanceController extends Controller
 
                 $recordAuditEvent();
 
+                SendFcmNotificationJob::dispatch(
+                    null,
+                    null,
+                    'Staff Check-In Recorded',
+                    "Staff attendance check-in recorded for employee {$employeeId}.",
+                    [
+                        'target_screen' => 'attendance',
+                        'type' => 'attendance_recorded',
+                        'attendance_id' => $attendanceId,
+                        'employee_id' => (string) $employeeId,
+                        'business_id' => (string) $businessId,
+                    ],
+                    (string) $businessId
+                );
+
                 return ApiResponse::success($fields, 'Check-in recorded successfully.', 201);
             } else {
                 // CHECKOUT
@@ -526,6 +542,21 @@ class AttendanceController extends Controller
             ]
         );
 
+        SendFcmNotificationJob::dispatch(
+            null,
+            null,
+            'Manual Attendance Pending Approval',
+            "Manual attendance ({$fields['attendanceStatus']}) recorded for employee {$employeeId}.",
+            [
+                'target_screen' => 'attendance',
+                'type' => 'attendance_recorded',
+                'attendance_id' => $attendanceId,
+                'employee_id' => (string) $employeeId,
+                'business_id' => (string) $businessId,
+            ],
+            (string) $businessId
+        );
+
         return ApiResponse::success($fields, 'Manual attendance recorded successfully.', 201);
     }
 
@@ -581,6 +612,28 @@ class AttendanceController extends Controller
             'updated_at' => now(),
             'payload' => json_encode($payload),
         ]);
+
+        $employeeId = (string) ($fields['employeeId'] ?? '');
+        if ($employeeId !== '') {
+            $empRow = DB::table('employees')->where('id', $employeeId)->first(['payload']);
+            $empPayload = $empRow ? (json_decode((string) $empRow->payload, true) ?: []) : [];
+            $empFields = $empPayload['fields'] ?? $empPayload;
+            $staffUid = is_array($empFields) ? (string) ($empFields['uid'] ?? '') : '';
+            if ($staffUid !== '') {
+                SendFcmNotificationJob::dispatch(
+                    [$staffUid],
+                    null,
+                    'Attendance Approved',
+                    'Your attendance record has been approved.',
+                    [
+                        'target_screen' => 'attendance',
+                        'type' => 'attendance_approved',
+                        'attendance_id' => (string) $id,
+                        'business_id' => $businessId,
+                    ]
+                );
+            }
+        }
 
         return ApiResponse::success([
             'recordId' => $id,

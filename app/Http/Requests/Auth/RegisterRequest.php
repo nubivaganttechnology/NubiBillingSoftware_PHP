@@ -36,9 +36,9 @@ class RegisterRequest extends FormRequest
                 'confirmed',
             ],
             'photo' => ['nullable', 'file', 'image', 'max:2048'], // 2 MB max
-            'aadhaar_file' => ['required', 'file', 'mimes:jpg,jpeg,png,pdf', 'max:5120'], // 5 MB max
+            'aadhaar_file' => ['nullable', 'file', 'mimes:jpg,jpeg,png,pdf', 'max:5120'], // 5 MB max (optional)
             'pan_file' => ['required', 'file', 'mimes:jpg,jpeg,png,pdf', 'max:5120'], // 5 MB max
-            'voter_file' => ['nullable', 'file', 'mimes:jpg,jpeg,png,pdf', 'max:5120'], // 5 MB max
+            'voter_file' => ['required', 'file', 'mimes:jpg,jpeg,png,pdf', 'max:5120'], // 5 MB max
             'terms_accepted' => ['required', 'accepted'],
             'terms_version' => ['required', 'string', 'max:50'],
         ];
@@ -68,12 +68,12 @@ class RegisterRequest extends FormRequest
             'password.confirmed' => 'Passwords do not match.',
             'photo.image' => 'Profile photo must be an image.',
             'photo.max' => 'Profile photo cannot exceed 2 MB.',
-            'aadhaar_file.required' => 'Please upload your Aadhaar card.',
             'aadhaar_file.mimes' => 'Aadhaar file must be a JPG, JPEG, PNG, or PDF.',
             'aadhaar_file.max' => 'Aadhaar file cannot exceed 5 MB.',
             'pan_file.required' => 'Please upload your PAN card.',
             'pan_file.mimes' => 'PAN file must be a JPG, JPEG, PNG, or PDF.',
             'pan_file.max' => 'PAN file cannot exceed 5 MB.',
+            'voter_file.required' => 'Please upload your Voter ID card.',
             'voter_file.mimes' => 'Voter card file must be a JPG, JPEG, PNG, or PDF.',
             'voter_file.max' => 'Voter card file cannot exceed 5 MB.',
             'terms_accepted.required' => 'You must accept the latest Terms & Conditions before registering.',

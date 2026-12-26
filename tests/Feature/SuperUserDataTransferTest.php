@@ -140,7 +140,7 @@ class SuperUserDataTransferTest extends TestCase
 
     private function seedOwnerDataset(): array
     {
-        $admin = $this->createUserAccount('admin-1', 'admin@test.com', 'ADMIN');
+        $admin = $this->createUserAccount('su-1', 'superuser@test.com', 'SUPER_USER');
         $ownerA = $this->createUserAccount('owner-a', 'ownera@test.com', 'USER');
         $ownerB = $this->createUserAccount('owner-b', 'ownerb@test.com', 'USER');
 
@@ -448,5 +448,242 @@ class SuperUserDataTransferTest extends TestCase
 
         $this->assertStringContainsString('INSERT OR REPLACE INTO `local_products`', (string) $sqlResp['sql']);
         $this->assertStringContainsString('CREATE TABLE IF NOT EXISTS local_products', (string) $sqlResp['ddl']);
+    }
+
+    public function test_ordinary_admin_is_denied_from_all_data_transfer_endpoints(): void
+    {
+        ['ownerA' => $ownerA] = $this->seedOwnerDataset();
+        $ordinaryAdmin = $this->createUserAccount('admin-ordinary', 'admin-ordinary@test.com', 'ADMIN');
+        $adminToken = $ordinaryAdmin->createToken('ordinary-admin')->plainTextToken;
+
+        DB::table('app_user_sessions')->insert([
+            'session_id' => 'sess-admin-test',
+            'user_id' => $ownerA->id,
+            'status' => 'ONLINE',
+            'last_heartbeat_at' => now(),
+        ]);
+
+        // #21-#24: Ordinary ADMIN must be denied whole-DB export, whole-DB import, clean-replace restore, SQL import, and local-sql
+        $this->withToken($adminToken)->getJson('/api/v1/superuser/data-transfer/users')->assertForbidden();
+        $this->withToken($adminToken)->getJson('/api/v1/superuser/data-transfer/manifest?scope=whole_db')->assertForbidden();
+        $this->withToken($adminToken)->getJson('/api/v1/superuser/data-transfer/export-chunk?scope=whole_db&table=products&format=json')->assertForbidden();
+        $this->withToken($adminToken)->postJson('/api/v1/superuser/data-transfer/import-prepare', [
+            'scope' => 'whole_db',
+            'mode' => 'clean_replace',
+            'confirm_phrase' => 'RESTORE WHOLE DB',
+        ])->assertForbidden();
+        $this->withToken($adminToken)->postJson('/api/v1/superuser/data-transfer/import-chunk', [
+            'scope' => 'whole_db',
+            'format' => 'json',
+            'table' => 'products',
+            'rows' => [['id' => 'prod-hack', 'business_id' => 'biz-a']],
+        ])->assertForbidden();
+        $this->withToken($adminToken)->postJson('/api/v1/superuser/data-transfer/import-chunk', [
+            'scope' => 'whole_db',
+            'format' => 'sql',
+            'statements' => ["INSERT INTO `products` (`id`, `business_id`) VALUES ('p1', 'biz-a');"],
+        ])->assertForbidden();
+        $this->withToken($adminToken)->postJson('/api/v1/superuser/data-transfer/sessions/sess-admin-test/request-local-sql')->assertForbidden();
+        $this->withToken($adminToken)->getJson('/api/v1/superuser/data-transfer/local-sql/LSQL-TEST123/status')->assertForbidden();
+        $this->withToken($adminToken)->getJson('/api/v1/superuser/data-transfer/local-sql/LSQL-TEST123/download')->assertForbidden();
+    }
+
+    public function test_whole_db_sql_import_blocks_dangerous_sql_set_and_protects_security_tables_and_forced_redaction(): void
+    {
+        ['admin' => $superUser, 'ownerA' => $ownerA] = $this->seedOwnerDataset();
+        $token = $superUser->createToken('superuser')->plainTextToken;
+
+        Schema::create('user_documents', function (Blueprint $table) {
+            $table->string('id')->primary();
+            $table->string('user_id');
+            $table->string('doc_type')->default('PAN');
+            $table->string('number_encrypted')->nullable();
+            $table->timestamps();
+        });
+        Schema::create('license_signing_keys', function (Blueprint $table) {
+            $table->string('id')->primary();
+            $table->text('private_key')->nullable();
+            $table->timestamps();
+        });
+        Schema::create('payment_gateway_configs', function (Blueprint $table) {
+            $table->string('id')->primary();
+            $table->string('gateway')->nullable();
+            $table->string('key_secret')->nullable();
+            $table->timestamps();
+        });
+        Schema::create('business_subscriptions', function (Blueprint $table) {
+            $table->string('id')->primary();
+            $table->string('business_id')->nullable();
+            $table->string('status')->default('ACTIVE');
+            $table->timestamps();
+        });
+        Schema::create('subscription_payments', function (Blueprint $table) {
+            $table->string('id')->primary();
+            $table->string('business_id')->nullable();
+            $table->string('gateway_signature')->nullable();
+            $table->timestamps();
+        });
+        Schema::create('roles', function (Blueprint $table) {
+            $table->string('id')->primary();
+            $table->json('payload')->nullable();
+            $table->timestamps();
+        });
+        Schema::create('permissions', function (Blueprint $table) {
+            $table->string('id')->primary();
+            $table->json('payload')->nullable();
+            $table->timestamps();
+        });
+
+        DB::table('user_documents')->insert(['id' => 'doc-sec-1', 'user_id' => $ownerA->id, 'number_encrypted' => 'SECRET_PAN_123']);
+        DB::table('license_signing_keys')->insert(['id' => 'key-1', 'private_key' => 'ED25519_PRIVATE_KEY_SECRET']);
+        DB::table('payment_gateway_configs')->insert(['id' => 'pg-1', 'gateway' => 'RAZORPAY', 'key_secret' => 'RZP_SECRET_999']);
+        DB::table('business_subscriptions')->insert(['id' => 'sub-1', 'business_id' => 'biz-a', 'status' => 'ACTIVE']);
+        DB::table('subscription_payments')->insert(['id' => 'pay-1', 'business_id' => 'biz-a', 'gateway_signature' => 'SIG_SECRET']);
+        DB::table('roles')->insert(['id' => 'role-1', 'payload' => json_encode(['name' => 'Cashier'])]);
+        DB::table('permissions')->insert(['id' => 'perm-1', 'payload' => json_encode(['name' => 'sales'])]);
+
+        // #29: redact_secrets=false cannot disable mandatory secret redaction
+        $userExport = $this->withToken($token)
+            ->getJson('/api/v1/superuser/data-transfer/export-chunk?scope=whole_db&table=users&format=json&redact_secrets=0')
+            ->assertOk()
+            ->json('data.rows');
+        $this->assertSame('[REDACTED]', $userExport[0]['password']);
+
+        $docExport = $this->withToken($token)
+            ->getJson('/api/v1/superuser/data-transfer/export-chunk?scope=whole_db&table=user_documents&format=json&redact_secrets=false')
+            ->assertOk()
+            ->json('data.rows');
+        $this->assertSame('[REDACTED]', $docExport[0]['number_encrypted']);
+
+        // #30: Signing keys & gateway configs cannot be exported even with include_system_tables=1
+        $this->withToken($token)
+            ->getJson('/api/v1/superuser/data-transfer/export-chunk?scope=whole_db&table=license_signing_keys&format=json&include_system_tables=1')
+            ->assertStatus(422);
+        $this->withToken($token)
+            ->getJson('/api/v1/superuser/data-transfer/export-chunk?scope=whole_db&table=payment_gateway_configs&format=json&include_system_tables=1')
+            ->assertStatus(422);
+
+        // #26-#28: Dangerous SQL, SET statements, unsupported syntax, and stacked multi-statements are all rejected safely
+        $dangerousStatements = [
+            'DROP TABLE products;',
+            'TRUNCATE TABLE products;',
+            "DELETE FROM products WHERE id = 'prod-a-1';",
+            'ALTER TABLE products ADD COLUMN evil TEXT;',
+            "CREATE USER 'evil'@'%' IDENTIFIED BY 'pass';",
+            "GRANT ALL PRIVILEGES ON *.* TO 'evil'@'%';",
+            "REVOKE ALL PRIVILEGES ON *.* FROM 'evil'@'%';",
+            'SHUTDOWN;',
+            "LOAD DATA INFILE '/etc/passwd' INTO TABLE products;",
+            "SELECT * INTO OUTFILE '/tmp/leak.txt' FROM users;",
+            'SET GLOBAL max_connections = 999;',
+            "SET @x = 'y';",
+            "UPDATE users SET role = 'SUPER_USER' WHERE id = 'owner-a';",
+            'CALL evil_proc();',
+            "INSERT INTO `products` (`id`, `business_id`) VALUES ('prod-stacked', 'biz-a'); DROP TABLE products;",
+        ];
+        $sqlRes = $this->withToken($token)
+            ->postJson('/api/v1/superuser/data-transfer/import-chunk', [
+                'scope' => 'whole_db',
+                'format' => 'sql',
+                'statements' => $dangerousStatements,
+            ])
+            ->assertOk()
+            ->json('data');
+
+        $this->assertSame(0, $sqlRes['executed']);
+        $this->assertSame(0, $sqlRes['processed_rows']);
+        $this->assertSame(count($dangerousStatements), $sqlRes['failed']);
+        $this->assertTrue(DB::table('products')->where('id', 'prod-a-1')->exists());
+        $this->assertFalse(DB::table('products')->where('id', 'prod-stacked')->exists());
+        $this->assertSame('USER', DB::table('users')->where('id', 'owner-a')->value('role'));
+
+        // User-scope SET also rejected (never reaches DB::unprepared)
+        $userSetRes = $this->withToken($token)
+            ->postJson('/api/v1/superuser/data-transfer/import-chunk', [
+                'scope' => 'user',
+                'target_user_id' => 'owner-a',
+                'format' => 'sql',
+                'statements' => ['SET NAMES utf8mb4;'],
+            ])
+            ->assertOk()
+            ->json('data');
+        $this->assertSame(0, $userSetRes['executed']);
+        $this->assertSame(1, $userSetRes['failed']);
+
+        // Valid whole_db INSERT / REPLACE SQL restore of operational rows STILL succeeds via safe structured parser
+        $validSqlRes = $this->withToken($token)
+            ->postJson('/api/v1/superuser/data-transfer/import-chunk', [
+                'scope' => 'whole_db',
+                'format' => 'sql',
+                'statements' => [
+                    'CREATE TABLE IF NOT EXISTS `products` (`id` varchar(255) PRIMARY KEY);',
+                    "INSERT INTO `products` (`id`, `business_id`, `tenant_id`, `status`, `is_deleted`) VALUES ('prod-whole-safe', 'biz-a', 'owner-a', 'ACTIVE', 0);",
+                ],
+            ])
+            ->assertOk()
+            ->json('data');
+        $this->assertSame(1, $validSqlRes['executed']);
+        $this->assertSame(1, $validSqlRes['processed_rows']);
+        $this->assertSame(0, $validSqlRes['failed']);
+        $this->assertTrue(DB::table('products')->where('id', 'prod-whole-safe')->exists());
+
+        // #30: Security-sensitive tables cannot be overwritten via JSON or SQL import, nor can users.role escalate
+        foreach (['license_signing_keys', 'payment_gateway_configs', 'business_subscriptions', 'subscription_payments', 'roles', 'permissions', 'app_remote_feature_flags'] as $protectedTable) {
+            $this->withToken($token)
+                ->postJson('/api/v1/superuser/data-transfer/import-chunk', [
+                    'scope' => 'whole_db',
+                    'format' => 'json',
+                    'table' => $protectedTable,
+                    'rows' => [['id' => 'tamper-1']],
+                ])
+                ->assertStatus(422);
+        }
+
+        // Users JSON import cannot elevate existing or newly inserted user to SUPER_USER/ADMIN
+        $this->withToken($token)
+            ->postJson('/api/v1/superuser/data-transfer/import-chunk', [
+                'scope' => 'whole_db',
+                'format' => 'json',
+                'table' => 'users',
+                'rows' => [
+                    ['id' => 'owner-a', 'name' => 'Owner A Restored', 'role' => 'SUPER_USER', 'email' => 'ownera@test.com', 'phone' => '9000000001'],
+                ],
+            ])
+            ->assertOk();
+        $this->assertSame('USER', DB::table('users')->where('id', 'owner-a')->value('role'));
+
+        $escNew = $this->withToken($token)
+            ->postJson('/api/v1/superuser/data-transfer/import-chunk', [
+                'scope' => 'whole_db',
+                'format' => 'json',
+                'table' => 'users',
+                'rows' => [
+                    ['id' => 'forged-su', 'name' => 'Forged', 'role' => 'SUPER_USER', 'email' => 'forged@test.com', 'phone' => '9000000999'],
+                ],
+            ])
+            ->assertOk()
+            ->json('data');
+        $this->assertSame(1, $escNew['failed']);
+        $this->assertFalse(DB::table('users')->where('id', 'forged-su')->exists());
+
+        // #25 & Clean replace safety: protected licensing/payment/user/role tables survive clean_replace prepare
+        $cleanRes = $this->withToken($token)
+            ->postJson('/api/v1/superuser/data-transfer/import-prepare', [
+                'scope' => 'whole_db',
+                'mode' => 'clean_replace',
+                'confirm_phrase' => 'RESTORE WHOLE DB',
+                'include_system_tables' => true,
+            ])
+            ->assertOk()
+            ->json('data');
+        $this->assertContains('products', $cleanRes['tables']);
+        $this->assertNotContains('license_signing_keys', $cleanRes['tables']);
+        $this->assertNotContains('payment_gateway_configs', $cleanRes['tables']);
+        $this->assertNotContains('business_subscriptions', $cleanRes['tables']);
+        $this->assertNotContains('users', $cleanRes['tables']);
+        $this->assertTrue(DB::table('license_signing_keys')->where('id', 'key-1')->exists());
+        $this->assertTrue(DB::table('payment_gateway_configs')->where('id', 'pg-1')->exists());
+        $this->assertTrue(DB::table('business_subscriptions')->where('id', 'sub-1')->exists());
+        $this->assertTrue(DB::table('users')->where('id', 'owner-a')->exists());
     }
 }

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Jobs\SendFcmNotificationJob;
 use App\Models\AppRelease;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -108,6 +109,26 @@ class SuperUserReleaseController extends Controller
             'created_by' => $request->user()?->id,
         ]);
 
+        $notesPreview = trim((string) ($release->release_notes ?? ''));
+        $body = $notesPreview !== ''
+            ? "NubiBill v{$release->version} is now available: ".mb_substr($notesPreview, 0, 180)
+            : "NubiBill v{$release->version} ({$release->platform}) is now available to install.";
+
+        SendFcmNotificationJob::dispatch(
+            null,
+            'all_users',
+            "New Update Available: v{$release->version}",
+            $body,
+            [
+                'target_screen' => 'ota_update',
+                'category' => 'FEATURE',
+                'type' => 'app_update_available',
+                'version' => (string) $release->version,
+                'platform' => (string) $release->platform,
+                'is_mandatory' => $release->is_mandatory ? 'true' : 'false',
+            ]
+        );
+
         return ApiResponse::success([
             'release' => $release->toApiArray(),
         ], "Release v{$release->version} published successfully.", 201);
@@ -191,6 +212,19 @@ class SuperUserReleaseController extends Controller
             'is_recalled' => true,
             'recall_reason' => $validated['reason'] ?? 'Recalled by SuperUser. Please roll back to the previous stable version.',
         ]);
+
+        SendFcmNotificationJob::dispatch(
+            null,
+            'all_users',
+            "Update Recalled: v{$release->version}",
+            (string) ($release->recall_reason ?? "Release v{$release->version} has been recalled. Please roll back."),
+            [
+                'target_screen' => 'ota_update',
+                'category' => 'SECURITY',
+                'type' => 'app_update_recalled',
+                'version' => (string) $release->version,
+            ]
+        );
 
         return ApiResponse::success([
             'release' => $release->fresh()->toApiArray(),

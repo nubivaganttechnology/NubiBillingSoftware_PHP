@@ -19,6 +19,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 
 class SyncController extends Controller
 {
@@ -48,7 +49,7 @@ class SyncController extends Controller
         'roles',
     ];
 
-    /** Internal security/subscription/auth tables that must never be writable via Sync APIs. */
+    /** Internal security/subscription/auth tables that must never be readable or writable via Sync APIs. */
     private const PROTECTED_NON_SYNC_COLLECTIONS = [
         'plans',
         'plan_features',
@@ -65,12 +66,168 @@ class SyncController extends Controller
         'business_license_tokens',
         'license_signing_keys',
         'payment_gateway_configs',
+        'gateway_webhook_events',
         'audit_logs',
+        'master_data_audit_logs',
         'personal_access_tokens',
         'password_reset_tokens',
         'sessions',
         'email_otps',
         'app_remote_feature_flags',
+        'app_user_feature_overrides',
+        'app_user_sessions',
+        'app_screen_traces',
+        'app_releases',
+        'sync_dead_letter_queue',
+        'user_documents',
+        'user_device_tokens',
+        'user_complaints',
+        'product_field_definitions',
+        'product_field_config_versions',
+        'terms_and_conditions',
+        'migrations',
+        'migration_batches',
+        'migration_errors',
+        'migration_files',
+        'migration_logs',
+        'cache',
+        'cache_locks',
+        'jobs',
+        'job_batches',
+        'failed_jobs',
+    ];
+
+    /** Explicit allow-list of syncable collection names mapped to canonical MySQL table names. */
+    private const SYNCABLE_COLLECTIONS = [
+        'users' => 'users',
+        'user' => 'users',
+        'businesses' => 'businesses',
+        'outlets' => 'outlets',
+        'business_settings' => 'business_settings',
+        'business_name_reservations' => 'business_name_reservations',
+        'document_sequences' => 'document_sequences',
+        'employees' => 'employees',
+        'employee_outlet_allocations' => 'employee_outlet_allocations',
+        'employee_activities' => 'employee_activities',
+        'staff_attendance' => 'staff_attendance',
+        'staff_attendance_events' => 'staff_attendance_events',
+        'staff_khata_transactions' => 'staff_khata_transactions',
+        'salary_profiles' => 'salary_profiles',
+        'employee_salary_profiles' => 'salary_profiles',
+        'salary_periods' => 'salary_periods',
+        'salaries' => 'salaries',
+        'products' => 'products',
+        'product_variants' => 'product_variants',
+        'outlet_products' => 'outlet_products',
+        'product_purchase_options' => 'product_purchase_options',
+        'stock_balances' => 'stock_balances',
+        'stock_movements' => 'stock_movements',
+        'stock_transfers' => 'stock_transfers',
+        'inventory_transactions' => 'inventory_transactions',
+        'inventory_batches' => 'inventory_batches',
+        'inventory_batch_movements' => 'inventory_batch_movements',
+        'inventory_settings' => 'inventory_settings',
+        'historical_stock_adjustments' => 'historical_stock_adjustments',
+        'service_recipes' => 'service_recipes',
+        'service_recipe_items' => 'service_recipe_items',
+        'storage_locations' => 'storage_locations',
+        'godowns' => 'godowns',
+        'godown_code_reservations' => 'godown_code_reservations',
+        'racks' => 'racks',
+        'shelves' => 'shelves',
+        'customers' => 'customers',
+        'customer_balances' => 'customer_balances',
+        'customer_ledger_entries' => 'customer_ledger_entries',
+        'invoices' => 'invoices',
+        'invoice_items' => 'invoice_items',
+        'payments' => 'payments',
+        'quotations' => 'quotations',
+        'returns' => 'returns',
+        'return_items' => 'return_items',
+        'return_reasons' => 'return_reasons',
+        'return_audits' => 'return_audits',
+        'purchases' => 'purchases',
+        'purchase_bills' => 'purchase_bills',
+        'purchase_bill_items' => 'purchase_bill_items',
+        'purchase_orders' => 'purchase_orders',
+        'purchase_order_items' => 'purchase_order_items',
+        'purchase_returns' => 'purchase_returns',
+        'goods_receipts' => 'goods_receipts',
+        'suppliers' => 'suppliers',
+        'supplier_balances' => 'supplier_balances',
+        'supplier_businesses' => 'supplier_businesses',
+        'supplier_ledger_entries' => 'supplier_ledger_entries',
+        'supplier_payments' => 'supplier_payments',
+        'supplier_refunds' => 'supplier_refunds',
+        'financial_transactions' => 'financial_transactions',
+        'ledger_entries' => 'ledger_entries',
+        'expenses' => 'expenses',
+        'product_catalogue_releases' => 'product_catalogue_releases',
+        'product_categories' => 'product_categories',
+        'product_subcategories' => 'product_subcategories',
+        'brands' => 'brands',
+        'product_attributes' => 'product_attributes',
+        'product_attribute_options' => 'product_attribute_options',
+        'subcategory_attribute_templates' => 'subcategory_attribute_templates',
+        'units' => 'units',
+        'unit_conversions' => 'unit_conversions',
+        'hsn_codes' => 'hsn_codes',
+        'pack_sizes' => 'pack_sizes',
+        'app_config' => 'app_config',
+        'business_types' => 'business_types',
+        'business_sub_types' => 'business_sub_types',
+        'business_subtype_masters' => 'business_subtype_masters',
+        'category_specification_templates' => 'category_specification_templates',
+        'central_product_master' => 'central_product_master',
+        'central_product_master_verified' => 'central_product_master_verified',
+        'central_product_variants' => 'central_product_variants',
+        'roles' => 'roles',
+        'permissions' => 'permissions',
+        'system_error_analytics' => 'system_error_analytics',
+    ];
+
+    /** Normalized keys that staff accounts may never set on employee sync payloads. */
+    private const EMPLOYEE_FORBIDDEN_SYNC_KEYS = [
+        'permissionids',
+        'revokedpermissionids',
+        'permissions',
+        'roleids',
+        'roleid',
+        'roles',
+        'role',
+        'outletids',
+        'outletid',
+        'businessids',
+        'owneruid',
+        'uid',
+        'status',
+        'isactive',
+        'isdeleted',
+        'assignedstoragelocationids',
+        'storagelocationids',
+        'creatorrole',
+        'createdby',
+        'salaryprofileid',
+        'basesalary',
+        'salary',
+        'ctc',
+    ];
+
+    /** Normalized keys that non-admin users may never set on user sync payloads. */
+    private const USER_FORBIDDEN_SYNC_KEYS = [
+        'role',
+        'status',
+        'isdeleted',
+        'isactive',
+        'businessids',
+        'outletids',
+        'roleid',
+        'roleids',
+        'permissionids',
+        'revokedpermissionids',
+        'permissions',
+        'password',
+        'remembertoken',
     ];
 
     private static function parseAppTimestamp(string $value): Carbon
@@ -207,6 +364,7 @@ class SyncController extends Controller
         $now = now();
         $isoNow = $now->toIso8601String();
         $writeResults = [];
+        $batchProductContext = $this->extractBatchProductContext($writes);
 
         DB::beginTransaction();
         try {
@@ -221,23 +379,33 @@ class SyncController extends Controller
                         throw new AuthorizationException("Collection '{$collection}' cannot be modified via sync.");
                     }
 
-                    if ($collection && $id && Schema::hasTable($collection)) {
-                        $existing = DB::table($collection)->where('id', $id)->first();
-                        if ($existing) {
-                            $this->authorizeSyncWrite($request, $collection, $id, [], $existing);
-                            $this->enforceSyncSubscription($collection, $existing, null, true, $request->user());
-                        }
-                        $deleteUpdate = [
-                            'updated_at' => $now,
-                        ];
-                        if (Schema::hasColumn($collection, 'is_deleted')) {
-                            $deleteUpdate['is_deleted'] = 1;
-                        }
-                        if (Schema::hasColumn($collection, 'status')) {
-                            $deleteUpdate['status'] = 'DELETED';
-                        }
-                        DB::table($collection)->where('id', $id)->update($deleteUpdate);
+                    $table = $collection ? $this->resolveSyncableTable($collection) : null;
+                    if (! $collection || ! $id || ! $table) {
+                        throw ValidationException::withMessages([
+                            'writes' => "Unsupported sync collection '{$collection}'.",
+                        ]);
                     }
+
+                    $tableAvailable = $this->tableExists($table);
+                    $existing = $tableAvailable ? DB::table($table)->where('id', $id)->first() : null;
+                    $scopeFields = $this->extractRequestScopeFields($request);
+                    $this->authorizeSyncWrite($request, $table, $id, $scopeFields, $existing, 'delete', $collection);
+
+                    if (! $tableAvailable || ! $existing) {
+                        throw new NotFoundHttpException("Document {$id} not found in {$collection}.");
+                    }
+
+                    $this->enforceSyncSubscription($table, $existing, null, true, $request->user());
+                    $deleteUpdate = [
+                        'updated_at' => $now,
+                    ];
+                    if (Schema::hasColumn($table, 'is_deleted')) {
+                        $deleteUpdate['is_deleted'] = 1;
+                    }
+                    if (Schema::hasColumn($table, 'status')) {
+                        $deleteUpdate['status'] = 'DELETED';
+                    }
+                    DB::table($table)->where('id', $id)->update($deleteUpdate);
                     $writeResults[] = ['updateTime' => $isoNow];
                 } elseif (isset($write['update'])) {
                     $doc = $write['update'];
@@ -252,58 +420,88 @@ class SyncController extends Controller
                         throw new AuthorizationException("Collection '{$collection}' cannot be modified via sync.");
                     }
 
-                    if ($collection && $id && Schema::hasTable($collection)) {
-                        $businessId = $decoded['businessId'] ?? null;
-                        $outletId = $decoded['outletId'] ?? null;
-                        $tenantId = $decoded['tenantId'] ?? null;
-                        $status = strtoupper((string) ($decoded['status'] ?? 'ACTIVE'));
-                        $isDeleted = (! empty($decoded['isDeleted']) || $status === 'DELETED') ? 1 : 0;
-                        $docPath = "$collection/$id";
+                    $table = $collection ? $this->resolveSyncableTable($collection) : null;
+                    if (! $collection || ! $id || ! $table) {
+                        throw ValidationException::withMessages([
+                            'writes' => "Unsupported sync collection '{$collection}'.",
+                        ]);
+                    }
 
-                        $existing = DB::table($collection)->where('id', $id)->first();
-                        $this->authorizeSyncWrite($request, $collection, $id, $decoded, $existing);
-                        $this->enforceSyncSubscription($collection, $existing, $decoded, false, $request->user());
-                        $existingPayload = $existing ? (json_decode($existing->payload, true) ?: []) : [];
-                        $existingDecoded = self::decodeFields($existingPayload['fields'] ?? []);
-                        $mergedFields = array_merge($existingDecoded, $decoded);
+                    $tableAvailable = $this->tableExists($table);
+                    $existing = $tableAvailable ? DB::table($table)->where('id', $id)->first() : null;
+                    $action = $existing ? 'update' : 'create';
+                    $this->authorizeSyncWrite($request, $table, $id, $decoded, $existing, $action, $collection, is_array($rawFields) ? $rawFields : []);
 
-                        if ($collection === 'products') {
-                            $this->enforceSyncedProductCustomFields(
-                                $mergedFields,
-                                $existingDecoded,
-                                $decoded,
-                                $existing,
-                                $isDeleted === 1,
-                            );
-                        }
+                    if (! $tableAvailable) {
+                        throw new NotFoundHttpException("Collection {$collection} not found.");
+                    }
 
-                        $payload = [
-                            '_documentId' => $id,
-                            '_documentPath' => $docPath,
-                            'fields' => $mergedFields,
+                    $businessId = $decoded['businessId'] ?? null;
+                    $outletId = $decoded['outletId'] ?? null;
+                    $tenantId = $decoded['tenantId'] ?? null;
+                    $status = strtoupper((string) ($decoded['status'] ?? 'ACTIVE'));
+                    $isDeleted = (! empty($decoded['isDeleted']) || $status === 'DELETED') ? 1 : 0;
+                    $docPath = "$collection/$id";
+
+                    $this->enforceSyncSubscription($table, $existing, $decoded, false, $request->user());
+                    $existingPayload = $existing ? (json_decode($existing->payload, true) ?: []) : [];
+                    $existingDecoded = self::decodeFields($existingPayload['fields'] ?? []);
+                    $mergedFields = array_merge($existingDecoded, $decoded);
+
+                    if ($table === 'products') {
+                        $prevCat = trim((string) ($existingDecoded['categoryId'] ?? $existingDecoded['category_id'] ?? ''));
+                        $prevSub = trim((string) ($existingDecoded['subcategoryId'] ?? $existingDecoded['subcategory_id'] ?? ''));
+                        $this->enforceSyncedProductCustomFields(
+                            $mergedFields,
+                            $existingDecoded,
+                            $decoded,
+                            $existing,
+                            $isDeleted === 1,
+                        );
+                        $nextCat = trim((string) ($mergedFields['categoryId'] ?? $mergedFields['category_id'] ?? ''));
+                        $nextSub = trim((string) ($mergedFields['subcategoryId'] ?? $mergedFields['subcategory_id'] ?? ''));
+                        $batchProductContext[$id] = [
+                            'categoryId' => $nextCat,
+                            'subcategoryId' => $nextSub,
+                            'classificationChanged' => $existing !== null && ($nextCat !== $prevCat || $nextSub !== $prevSub),
                         ];
+                    } elseif ($table === 'product_variants') {
+                        $this->enforceSyncedVariantCustomFields(
+                            $mergedFields,
+                            $existingDecoded,
+                            $decoded,
+                            $existing,
+                            $isDeleted === 1,
+                            $batchProductContext,
+                        );
+                    }
 
-                        if (
-                            $collection === 'invoices'
-                            && $isDeleted === 0
-                            && $status !== 'CANCELLED'
-                            && ! empty($mergedFields['items'])
-                            && is_array($mergedFields['items'])
-                        ) {
-                            $this->enforceSyncedInvoicePurchaseFloor(
-                                (string) ($businessId ?? $existingDecoded['businessId'] ?? ''),
-                                $mergedFields['items']
-                            );
-                        }
+                    $payload = [
+                        '_documentId' => $id,
+                        '_documentPath' => $docPath,
+                        'fields' => $mergedFields,
+                    ];
 
-                        $row = $this->mapRowColumns($collection, $id, $docPath, $decoded, $payload, $existing, $now);
+                    if (
+                        $table === 'invoices'
+                        && $isDeleted === 0
+                        && $status !== 'CANCELLED'
+                        && ! empty($mergedFields['items'])
+                        && is_array($mergedFields['items'])
+                    ) {
+                        $this->enforceSyncedInvoicePurchaseFloor(
+                            (string) ($businessId ?? $existingDecoded['businessId'] ?? ''),
+                            $mergedFields['items']
+                        );
+                    }
 
-                        if ($existing) {
-                            DB::table($collection)->where('id', $id)->update($row);
-                        } else {
-                            $row['created_at'] = isset($decoded['createdAt']) ? self::parseAppTimestamp((string) $decoded['createdAt']) : $now;
-                            DB::table($collection)->insert($row);
-                        }
+                    $row = $this->mapRowColumns($table, $id, $docPath, $decoded, $payload, $existing, $now);
+
+                    if ($existing) {
+                        DB::table($table)->where('id', $id)->update($row);
+                    } else {
+                        $row['created_at'] = isset($decoded['createdAt']) ? self::parseAppTimestamp((string) $decoded['createdAt']) : $now;
+                        DB::table($table)->insert($row);
                     }
                     $writeResults[] = ['updateTime' => $isoNow];
                 }
@@ -319,6 +517,16 @@ class SyncController extends Controller
             DB::rollBack();
 
             return $e->render($request);
+        } catch (NotFoundHttpException $e) {
+            DB::rollBack();
+
+            return response()->json([
+                'error' => [
+                    'code' => 404,
+                    'message' => $e->getMessage() ?: 'Sync document not found.',
+                    'status' => 'NOT_FOUND',
+                ],
+            ], 404);
         } catch (ValidationException $e) {
             DB::rollBack();
 
@@ -428,6 +636,97 @@ class SyncController extends Controller
     }
 
     /**
+     * Normalize snake_case and camelCase classification fields so incoming values override stale aliases.
+     *
+     * @param  array<string, mixed>  $mergedFields
+     * @param  array<string, mixed>  $existingDecoded
+     * @param  array<string, mixed>  $decoded
+     * @return array{
+     *     categoryId: string,
+     *     previousCategoryId: string,
+     *     subcategoryId: string,
+     *     previousSubcategoryId: string,
+     *     brandId: string,
+     *     hasCatInput: bool,
+     *     hasSubInput: bool,
+     *     hasBrandInput: bool,
+     * }
+     */
+    private function normalizeProductClassificationFields(
+        array &$mergedFields,
+        array $existingDecoded,
+        array $decoded,
+    ): array {
+        $extractAlias = static function (array $source, string $camel, string $snake): ?string {
+            if (array_key_exists($camel, $source)) {
+                $camelRaw = $source[$camel];
+                $camelTrim = is_string($camelRaw) || is_numeric($camelRaw) ? trim((string) $camelRaw) : '';
+                if ($camelTrim !== '' || ! array_key_exists($snake, $source)) {
+                    return $camelTrim !== '' ? $camelTrim : null;
+                }
+            }
+            if (array_key_exists($snake, $source)) {
+                $snakeRaw = $source[$snake];
+                $snakeTrim = is_string($snakeRaw) || is_numeric($snakeRaw) ? trim((string) $snakeRaw) : '';
+
+                return $snakeTrim !== '' ? $snakeTrim : null;
+            }
+
+            return null;
+        };
+
+        $hasCatInput = array_key_exists('categoryId', $decoded) || array_key_exists('category_id', $decoded);
+        $hasSubInput = array_key_exists('subcategoryId', $decoded) || array_key_exists('subcategory_id', $decoded);
+        $hasBrandInput = array_key_exists('brandId', $decoded) || array_key_exists('brand_id', $decoded);
+
+        $previousCategoryId = $extractAlias($existingDecoded, 'categoryId', 'category_id') ?? '';
+        $previousSubcategoryId = $extractAlias($existingDecoded, 'subcategoryId', 'subcategory_id') ?? '';
+        $previousBrandId = $extractAlias($existingDecoded, 'brandId', 'brand_id') ?? '';
+
+        $categoryId = $hasCatInput
+            ? ($extractAlias($decoded, 'categoryId', 'category_id') ?? '')
+            : $previousCategoryId;
+        $subcategoryId = $hasSubInput
+            ? ($extractAlias($decoded, 'subcategoryId', 'subcategory_id') ?? '')
+            : $previousSubcategoryId;
+        $brandId = $hasBrandInput
+            ? ($extractAlias($decoded, 'brandId', 'brand_id') ?? '')
+            : $previousBrandId;
+
+        if ($hasCatInput || array_key_exists('categoryId', $mergedFields) || array_key_exists('category_id', $mergedFields)) {
+            $mergedFields['categoryId'] = $categoryId !== '' ? $categoryId : null;
+            unset($mergedFields['category_id']);
+        }
+        if ($hasSubInput || array_key_exists('subcategoryId', $mergedFields) || array_key_exists('subcategory_id', $mergedFields)) {
+            $mergedFields['subcategoryId'] = $subcategoryId !== '' ? $subcategoryId : null;
+            unset($mergedFields['subcategory_id']);
+            if ($hasSubInput && $subcategoryId === ''
+                && (! array_key_exists('subcategory', $decoded) || trim((string) ($decoded['subcategory'] ?? '')) === '')) {
+                $mergedFields['subcategory'] = null;
+            }
+        }
+        if ($hasBrandInput || array_key_exists('brandId', $mergedFields) || array_key_exists('brand_id', $mergedFields)) {
+            $mergedFields['brandId'] = $brandId !== '' ? $brandId : null;
+            unset($mergedFields['brand_id']);
+            if ($hasBrandInput && $brandId === ''
+                && (! array_key_exists('brand', $decoded) || trim((string) ($decoded['brand'] ?? '')) === '')) {
+                $mergedFields['brand'] = null;
+            }
+        }
+
+        return [
+            'categoryId' => $categoryId,
+            'previousCategoryId' => $previousCategoryId,
+            'subcategoryId' => $subcategoryId,
+            'previousSubcategoryId' => $previousSubcategoryId,
+            'brandId' => $brandId,
+            'hasCatInput' => $hasCatInput,
+            'hasSubInput' => $hasSubInput,
+            'hasBrandInput' => $hasBrandInput,
+        ];
+    }
+
+    /**
      * Validate product custom fields via the canonical ProductFieldConfigService.
      *
      * @param  array<string, mixed>  $mergedFields
@@ -450,15 +749,155 @@ class SyncController extends Controller
             ?? $mergedFields['business_id']
             ?? ($existing->business_id ?? '')
         ));
-        if ($businessId === '') {
+
+        $norm = $this->normalizeProductClassificationFields($mergedFields, $existingDecoded, $decoded);
+        $previousCategoryId = $norm['previousCategoryId'];
+        $previousSubcategoryId = $norm['previousSubcategoryId'];
+        $previousBrandId = trim((string) ($existingDecoded['brandId'] ?? $existingDecoded['brand_id'] ?? ''));
+        $hasCatInput = $norm['hasCatInput'];
+        $hasSubInput = $norm['hasSubInput'];
+        $hasBrandInput = $norm['hasBrandInput'];
+        $categoryId = $norm['categoryId'];
+        $subcategoryId = $norm['subcategoryId'];
+        $brandId = $norm['brandId'];
+
+        $categoryChanged = $existing !== null && $hasCatInput && $categoryId !== $previousCategoryId;
+        $subcategoryChanged = $existing !== null && $hasSubInput && $subcategoryId !== $previousSubcategoryId;
+        $brandChanged = $existing !== null && $hasBrandInput && $brandId !== $previousBrandId;
+
+        $classificationValidator = app(\App\Services\ProductClassificationValidator::class);
+        if (
+            $categoryChanged
+            && ! $hasSubInput
+            && $businessId !== ''
+            && ! $classificationValidator->categoryHasActiveSubcategories($businessId, $categoryId)
+        ) {
+            $mergedFields['subcategoryId'] = null;
+            $mergedFields['subcategory'] = null;
+            unset($mergedFields['subcategory_id']);
+            $subcategoryId = '';
+            $subcategoryChanged = $previousSubcategoryId !== '';
+        }
+
+        $explicitNullSubcat = $existing !== null && $hasSubInput && $subcategoryId === '';
+        if (
+            $businessId !== ''
+            && ($existing === null || $categoryChanged || $subcategoryChanged || $brandChanged || $explicitNullSubcat)
+        ) {
+            $classificationError = $classificationValidator->validate(
+                businessId: $businessId,
+                categoryId: $categoryId !== '' ? $categoryId : null,
+                subcategoryId: $subcategoryId !== '' ? $subcategoryId : null,
+                brandId: $brandId !== '' ? $brandId : null,
+                validateCategory: $existing === null || $categoryChanged,
+                validateSubcategory: $existing === null || $categoryChanged || $subcategoryChanged,
+                validateBrand: $existing === null || $brandChanged,
+                requireSubcategoryIfAvailable: ($existing === null && $categoryId !== '') || $categoryChanged || $explicitNullSubcat,
+            );
+            if ($classificationError !== null) {
+                throw ValidationException::withMessages($classificationError['errors']);
+            }
+        }
+        $hasClassInput = $hasCatInput || $hasSubInput;
+
+        $this->enforceSyncedEntityCustomFields(
+            entityType: 'PRODUCT',
+            categoryId: $categoryId,
+            subcategoryId: $subcategoryId !== '' ? $subcategoryId : null,
+            hasClassificationInput: $hasClassInput,
+            mergedFields: $mergedFields,
+            existingDecoded: $existingDecoded,
+            decoded: $decoded,
+            existing: $existing,
+            classificationChanged: $categoryChanged || $subcategoryChanged,
+        );
+    }
+
+    /**
+     * Validate variant custom fields via the canonical ProductFieldConfigService using parent product category/subcategory.
+     *
+     * @param  array<string, mixed>  $mergedFields
+     * @param  array<string, mixed>  $existingDecoded
+     * @param  array<string, mixed>  $decoded
+     * @param  array<string, array{categoryId: string, subcategoryId: string}>  $batchProductContext
+     */
+    private function enforceSyncedVariantCustomFields(
+        array &$mergedFields,
+        array $existingDecoded,
+        array $decoded,
+        ?object $existing,
+        bool $isDeleted,
+        array $batchProductContext = [],
+    ): void {
+        if ($isDeleted) {
             return;
         }
 
-        $categoryId = trim((string) (
-            $mergedFields['categoryId']
-            ?? $mergedFields['category_id']
-            ?? ''
+        $productId = trim((string) ($mergedFields['productId'] ?? $mergedFields['product_id'] ?? ''));
+        $categoryId = '';
+        $subcategoryId = '';
+
+        $parentClassificationChanged = false;
+        if ($productId !== '' && isset($batchProductContext[$productId])) {
+            $categoryId = $batchProductContext[$productId]['categoryId'];
+            $subcategoryId = $batchProductContext[$productId]['subcategoryId'];
+            $parentClassificationChanged = ! empty($batchProductContext[$productId]['classificationChanged']);
+        } elseif ($productId !== '' && $this->tableExists('products')) {
+            $prodRow = DB::table('products')->where('id', $productId)->first(['payload']);
+            if ($prodRow && ! empty($prodRow->payload)) {
+                $pPayload = json_decode((string) $prodRow->payload, true) ?: [];
+                $pFields = self::decodeFields($pPayload['fields'] ?? []);
+                $categoryId = trim((string) ($pFields['categoryId'] ?? $pFields['category_id'] ?? ''));
+                $subcategoryId = trim((string) ($pFields['subcategoryId'] ?? $pFields['subcategory_id'] ?? ''));
+            }
+        }
+
+        if ($categoryId === '') {
+            $categoryId = trim((string) ($mergedFields['categoryId'] ?? $mergedFields['category_id'] ?? ''));
+        }
+        if ($subcategoryId === '') {
+            $subcategoryId = trim((string) ($mergedFields['subcategoryId'] ?? $mergedFields['subcategory_id'] ?? ''));
+        }
+
+        $this->enforceSyncedEntityCustomFields(
+            entityType: 'VARIANT',
+            categoryId: $categoryId,
+            subcategoryId: $subcategoryId !== '' ? $subcategoryId : null,
+            hasClassificationInput: $parentClassificationChanged,
+            mergedFields: $mergedFields,
+            existingDecoded: $existingDecoded,
+            decoded: $decoded,
+            existing: $existing,
+            classificationChanged: $parentClassificationChanged,
+        );
+    }
+
+    /**
+     * Shared custom-field enforcement for synced PRODUCT and VARIANT documents.
+     *
+     * @param  array<string, mixed>  $mergedFields
+     * @param  array<string, mixed>  $existingDecoded
+     * @param  array<string, mixed>  $decoded
+     */
+    private function enforceSyncedEntityCustomFields(
+        string $entityType,
+        string $categoryId,
+        ?string $subcategoryId,
+        bool $hasClassificationInput,
+        array &$mergedFields,
+        array $existingDecoded,
+        array $decoded,
+        ?object $existing,
+        bool $classificationChanged = false,
+    ): void {
+        $businessId = trim((string) (
+            $mergedFields['businessId']
+            ?? $mergedFields['business_id']
+            ?? ($existing->business_id ?? '')
         ));
+        if ($businessId === '') {
+            return;
+        }
 
         $existingCustom = is_array($existingDecoded['customFields'] ?? null)
             ? $existingDecoded['customFields']
@@ -472,11 +911,9 @@ class SyncController extends Controller
             || array_key_exists('custom_fields', $decoded);
         $hasAttrCustom = is_array($decoded['attributeValues'] ?? null)
             && array_key_exists('customAttributes', $decoded['attributeValues']);
-        $hasCategoryKey = array_key_exists('categoryId', $decoded)
-            || array_key_exists('category_id', $decoded);
 
         $isUpdate = $existing !== null;
-        if ($isUpdate && ! $hasCustomKey && ! $hasAttrCustom && ! $hasCategoryKey) {
+        if ($isUpdate && ! $hasCustomKey && ! $hasAttrCustom && ! $hasClassificationInput) {
             return;
         }
 
@@ -490,35 +927,75 @@ class SyncController extends Controller
                 ? $decoded['attributeValues']['customAttributes']
                 : [];
             $hasDefs = $categoryId !== ''
-                && ! empty($fieldService->resolveForBusinessCategory($businessId, $categoryId, true)['fields']);
+                && ! empty($fieldService->resolveForBusinessCategory($businessId, $categoryId, true, $entityType, $subcategoryId)['fields']);
             if (! $hasDefs && empty($existingCustom)) {
-                // Preserve legacy non-dynamic customAttributes (e.g. Construction Accessories) when no definitions exist.
+                // Preserve legacy non-dynamic customAttributes when no definitions exist.
                 return;
             }
             $submittedCustom = $incomingAttrCustom;
+        } elseif ($classificationChanged) {
+            $targetDefs = $categoryId !== ''
+                ? $fieldService->resolveForBusinessCategory($businessId, $categoryId, false, $entityType, $subcategoryId)['fields']
+                : [];
+            $targetKeys = array_flip(array_map(static fn (array $d): string => (string) $d['field_key'], $targetDefs));
+            $submittedCustom = array_intersect_key($existingCustom, $targetKeys);
         } else {
             $submittedCustom = $existingCustom;
         }
 
-        $validatedCustom = $fieldService->validateProductCustomFields(
+        $validatedCustom = $fieldService->validateEntityCustomFields(
             businessId: $businessId,
+            entityType: $entityType,
             categoryId: $categoryId !== '' ? $categoryId : null,
+            subcategoryId: $subcategoryId,
             submittedValues: $submittedCustom,
-            existingValues: $existingCustom,
+            existingValues: $classificationChanged ? [] : $existingCustom,
             isUpdate: $isUpdate,
         );
 
-        if ($validatedCustom['has_definitions'] || $hasCustomKey || ! empty($validatedCustom['values'])) {
+        if ($validatedCustom['has_definitions'] || $hasCustomKey || ! empty($validatedCustom['values']) || $classificationChanged) {
             $mergedFields['customFields'] = $validatedCustom['values'];
             $mergedFields['customFieldConfigVersion'] = $validatedCustom['config_version'];
+            $attrMap = is_array($mergedFields['attributeValues'] ?? null)
+                ? $mergedFields['attributeValues']
+                : [];
             if ($validatedCustom['has_definitions']) {
-                $attrMap = is_array($mergedFields['attributeValues'] ?? null)
-                    ? $mergedFields['attributeValues']
-                    : [];
                 $attrMap['customAttributes'] = $validatedCustom['values'];
+                $mergedFields['attributeValues'] = $attrMap;
+            } elseif (array_key_exists('customAttributes', $attrMap)) {
+                unset($attrMap['customAttributes']);
                 $mergedFields['attributeValues'] = $attrMap;
             }
         }
+    }
+
+    /**
+     * @param  mixed  $writes
+     * @return array<string, array{categoryId: string, subcategoryId: string}>
+     */
+    private function extractBatchProductContext(mixed $writes): array
+    {
+        if (! is_array($writes)) {
+            return [];
+        }
+        $context = [];
+        foreach ($writes as $write) {
+            if (! is_array($write) || ! isset($write['update']) || ! is_array($write['update'])) {
+                continue;
+            }
+            $doc = $write['update'];
+            $parsed = $this->parsePath((string) ($doc['name'] ?? ''));
+            if ($parsed['collection'] !== 'products' || ! $parsed['id']) {
+                continue;
+            }
+            $decoded = self::decodeFields($doc['fields'] ?? []);
+            $context[$parsed['id']] = [
+                'categoryId' => trim((string) ($decoded['categoryId'] ?? $decoded['category_id'] ?? '')),
+                'subcategoryId' => trim((string) ($decoded['subcategoryId'] ?? $decoded['subcategory_id'] ?? '')),
+            ];
+        }
+
+        return $context;
     }
 
     private function enforceSyncedInvoicePurchaseFloor(string $businessId, array $items): void
@@ -837,18 +1314,37 @@ class SyncController extends Controller
     }
 
     /**
-     * Resolve Firestore collection name to actual MySQL table name.
+     * Resolve an explicitly allow-listed Firestore collection name to its canonical MySQL table name.
+     */
+    private function resolveSyncableTable(string $collection): ?string
+    {
+        if (in_array($collection, self::PROTECTED_NON_SYNC_COLLECTIONS, true)) {
+            return null;
+        }
+
+        if (! array_key_exists($collection, self::SYNCABLE_COLLECTIONS)) {
+            return null;
+        }
+
+        $table = self::SYNCABLE_COLLECTIONS[$collection];
+        if ($collection === 'employee_salary_profiles' && $this->tableExists('employee_salary_profiles')) {
+            return 'employee_salary_profiles';
+        }
+
+        return $table;
+    }
+
+    /**
+     * Resolve allow-listed collection name to an existing MySQL table.
      */
     private function resolveTable(string $collection): ?string
     {
-        if ($this->tableExists($collection)) {
-            return $collection;
-        }
-        if ($collection === 'user' && $this->tableExists('users')) {
-            return 'users';
+        $table = $this->resolveSyncableTable($collection);
+        if ($table === null) {
+            return null;
         }
 
-        return null;
+        return $this->tableExists($table) ? $table : null;
     }
 
     /**
@@ -879,8 +1375,30 @@ class SyncController extends Controller
     public function getDocument(Request $request, string $collection, string $id): JsonResponse
     {
         $id = urldecode($id);
-        $table = $this->resolveTable($collection);
+        if (in_array($collection, self::PROTECTED_NON_SYNC_COLLECTIONS, true)) {
+            return response()->json([
+                'error' => [
+                    'code' => 403,
+                    'message' => "Collection '{$collection}' cannot be accessed via sync.",
+                    'status' => 'PERMISSION_DENIED',
+                ],
+            ], 403);
+        }
 
+        $syncableTable = $this->resolveSyncableTable($collection);
+        if (! $syncableTable) {
+            return response()->json([
+                'error' => [
+                    'code' => 404,
+                    'message' => "Collection $collection not found.",
+                    'status' => 'NOT_FOUND',
+                ],
+            ], 404);
+        }
+
+        $this->authorizeSyncCollectionRead($request, $syncableTable, $collection);
+
+        $table = $this->resolveTable($collection);
         if (! $table) {
             return response()->json([
                 'error' => [
@@ -923,6 +1441,7 @@ class SyncController extends Controller
         if (in_array($collection, self::CATALOGUE_SYNC_COLLECTIONS, true)) {
             $rawFields = $this->mergeCatalogueRelationalFields($table, $row, $rawFields);
         }
+        $rawFields = $this->sanitizeSyncDocumentFields($table, $this->authenticatedUser($request), $rawFields);
 
         $createTime = $row->created_at ? Carbon::parse($row->created_at)->toIso8601String() : now()->toIso8601String();
         $updateTime = $row->updated_at ? Carbon::parse($row->updated_at)->toIso8601String() : now()->toIso8601String();
@@ -950,23 +1469,33 @@ class SyncController extends Controller
             ], 403);
         }
 
-        $id = $id ?: ($request->query('documentId') ?: $request->input('id'));
-        $rawFields = $request->input('fields', []);
-        $decoded = self::decodeFields($rawFields);
-        $table = $this->resolveTable($collection);
-
-        if ($table !== null && in_array($table, self::PROTECTED_NON_SYNC_COLLECTIONS, true)) {
+        $syncableTable = $this->resolveSyncableTable($collection);
+        if (! $syncableTable) {
             return response()->json([
                 'error' => [
-                    'code' => 403,
-                    'message' => "Collection '{$collection}' cannot be modified via sync.",
-                    'status' => 'PERMISSION_DENIED',
+                    'code' => 404,
+                    'message' => "Collection $collection not found.",
+                    'status' => 'NOT_FOUND',
                 ],
-            ], 403);
+            ], 404);
         }
 
-        if (! $table && $collection === 'system_error_analytics') {
-            $this->authorizeSyncWrite($request, $collection, (string) ($id ?? $decoded['id'] ?? ''), $decoded, null);
+        $id = $id ?: ($request->query('documentId') ?: $request->input('id'));
+        $rawFields = $request->input('fields', []);
+        $decoded = self::decodeFields(is_array($rawFields) ? $rawFields : []);
+        $table = $this->resolveTable($collection);
+
+        if (! $table && $syncableTable === 'system_error_analytics') {
+            $this->authorizeSyncWrite(
+                $request,
+                $syncableTable,
+                (string) ($id ?? $decoded['id'] ?? ''),
+                $decoded,
+                null,
+                'create',
+                $collection,
+                is_array($rawFields) ? $rawFields : []
+            );
             try {
                 if (! Schema::hasTable('system_error_analytics')) {
                     Schema::create('system_error_analytics', function ($tableBlueprint) {
@@ -1018,24 +1547,44 @@ class SyncController extends Controller
         ];
 
         try {
-            $row = DB::transaction(function () use ($request, $table, $id, $docPath, $decoded, $payload, $now, &$rawFields): array {
+            $row = DB::transaction(function () use ($request, $table, $collection, $id, $docPath, $decoded, $payload, $now, &$rawFields): array {
                 $existing = DB::table($table)->where('id', $id)->lockForUpdate()->first();
-                $this->authorizeSyncWrite($request, $table, $id, $decoded, $existing);
+                $action = $existing ? 'update' : 'create';
+                $this->authorizeSyncWrite(
+                    $request,
+                    $table,
+                    $id,
+                    $decoded,
+                    $existing,
+                    $action,
+                    $collection,
+                    is_array($rawFields) ? $rawFields : []
+                );
                 $this->enforceSyncSubscription($table, $existing, $decoded, false, $request->user());
 
-                if ($table === 'products') {
+                if ($table === 'products' || $table === 'product_variants') {
                     $existingPayload = $existing ? (json_decode($existing->payload, true) ?: []) : [];
                     $existingDecoded = self::decodeFields($existingPayload['fields'] ?? []);
                     $mergedFields = array_merge($existingDecoded, $decoded);
                     $status = strtoupper((string) ($mergedFields['status'] ?? 'ACTIVE'));
                     $isDeleted = ! empty($mergedFields['isDeleted']) || $status === 'DELETED';
-                    $this->enforceSyncedProductCustomFields(
-                        $mergedFields,
-                        $existingDecoded,
-                        $decoded,
-                        $existing,
-                        $isDeleted,
-                    );
+                    if ($table === 'products') {
+                        $this->enforceSyncedProductCustomFields(
+                            $mergedFields,
+                            $existingDecoded,
+                            $decoded,
+                            $existing,
+                            $isDeleted,
+                        );
+                    } else {
+                        $this->enforceSyncedVariantCustomFields(
+                            $mergedFields,
+                            $existingDecoded,
+                            $decoded,
+                            $existing,
+                            $isDeleted,
+                        );
+                    }
                     $payload['fields'] = self::formatFirestoreFields($mergedFields);
                     $rawFields = $payload['fields'];
                 }
@@ -1094,7 +1643,30 @@ class SyncController extends Controller
             ? $requestedReadTime
             : now()->toIso8601String();
 
-        $table = $from ? $this->resolveTable($from) : null;
+        if (! is_string($from) || $from === '') {
+            return response()->json([
+                ['readTime' => $now],
+            ]);
+        }
+
+        if (in_array($from, self::PROTECTED_NON_SYNC_COLLECTIONS, true)) {
+            throw new AuthorizationException("Collection '{$from}' cannot be accessed via sync.");
+        }
+
+        $syncableTable = $this->resolveSyncableTable($from);
+        if (! $syncableTable) {
+            return response()->json([
+                'error' => [
+                    'code' => 404,
+                    'message' => "Collection $from not found.",
+                    'status' => 'NOT_FOUND',
+                ],
+            ], 404);
+        }
+
+        $this->authorizeSyncCollectionRead($request, $syncableTable, $from);
+
+        $table = $this->resolveTable($from);
         if (! $table) {
             return response()->json([
                 ['readTime' => $now],
@@ -1327,6 +1899,7 @@ class SyncController extends Controller
             if ($catalogueSync) {
                 $rawFields = $this->mergeCatalogueRelationalFields($table, $row, $rawFields);
             }
+            $rawFields = $this->sanitizeSyncDocumentFields($table, $this->authenticatedUser($request), $rawFields);
             $updateTime = $row->updated_at ? Carbon::parse($row->updated_at)->toIso8601String() : $now;
             $createTime = $row->created_at ? Carbon::parse($row->created_at)->toIso8601String() : $now;
 
@@ -1379,6 +1952,7 @@ class SyncController extends Controller
             'products',
             'product_variants',
             'outlet_products',
+            'product_purchase_options',
             'stock_balances',
             'stock_movements',
             'stock_transfers',
@@ -1386,6 +1960,8 @@ class SyncController extends Controller
             'inventory_batches',
             'inventory_batch_movements',
             'inventory_settings',
+            'service_recipes',
+            'service_recipe_items',
             'purchases',
             'purchase_bills',
             'purchase_bill_items',
@@ -1406,6 +1982,9 @@ class SyncController extends Controller
             'invoice_items',
             'payments',
             'quotations',
+            'returns',
+            'return_items',
+            'return_reasons',
             'expenses',
             'godowns',
             'godown_code_reservations',
@@ -1419,6 +1998,7 @@ class SyncController extends Controller
             'staff_attendance_events',
             'staff_khata_transactions',
             'salary_periods',
+            'salary_profiles',
             'employee_salary_profiles',
             'units',
             'unit_conversions',
@@ -1435,12 +2015,24 @@ class SyncController extends Controller
         $changes = [];
         $deleted = [];
         $tombstones = [];
+        $permissions = new EmployeePermissionService;
+        $seenTables = [];
 
         foreach ($operationalCollections as $collection) {
+            if (! $permissions->isAuthorizedForSyncRead($user, $collection)) {
+                continue;
+            }
+
             $table = $this->resolveTable($collection);
             if (! $table) {
                 continue;
             }
+
+            // Avoid emitting duplicate rows when a legacy alias maps to an already-synced table.
+            if ($collection === 'employee_salary_profiles' && isset($seenTables[$table])) {
+                continue;
+            }
+            $seenTables[$table] = true;
 
             $query = DB::table($table);
             $this->applyBusinessQueryScope(
@@ -1541,6 +2133,7 @@ class SyncController extends Controller
                 if (in_array($collection, self::CATALOGUE_SYNC_COLLECTIONS, true)) {
                     $rawFields = $this->mergeCatalogueRelationalFields($table, $row, $rawFields);
                 }
+                $rawFields = $this->sanitizeSyncDocumentFields($table, $user, $rawFields);
 
                 $updateTime = isset($row->updated_at) ? Carbon::parse($row->updated_at)->toIso8601String() : $now;
                 $createTime = isset($row->created_at) ? Carbon::parse($row->created_at)->toIso8601String() : $now;
@@ -1643,8 +2236,27 @@ class SyncController extends Controller
         }
     }
 
+    private function authorizeSyncCollectionRead(Request $request, string $table, string $collection): void
+    {
+        $user = $this->authenticatedUser($request);
+        if (in_array($collection, self::PROTECTED_NON_SYNC_COLLECTIONS, true)
+            || in_array($table, self::PROTECTED_NON_SYNC_COLLECTIONS, true)) {
+            throw new AuthorizationException("Collection '{$collection}' cannot be accessed via sync.");
+        }
+
+        if ($table === 'system_error_analytics' && ! $user->isAdmin()) {
+            throw new AuthorizationException('System telemetry is restricted to platform administrators.');
+        }
+
+        $perms = new EmployeePermissionService;
+        if (! $perms->isAuthorizedForSyncRead($user, $collection)) {
+            throw new AuthorizationException('You do not have permission to read this sync collection.');
+        }
+    }
+
     private function authorizeSyncRead(Request $request, string $table, string $collection, object $row): void
     {
+        $this->authorizeSyncCollectionRead($request, $table, $collection);
         $user = $this->authenticatedUser($request);
         if ($table === 'users') {
             if (! $user->isAdmin() && (string) $row->id !== (string) $user->id) {
@@ -1660,6 +2272,14 @@ class SyncController extends Controller
             : (string) ($row->business_id ?? $fields['businessId'] ?? '');
         if ($businessId !== '') {
             $this->assertBusinessAccess($user, $businessId);
+            if ($table === 'employees') {
+                $perms = new EmployeePermissionService;
+                if ($perms->isStaff($user)
+                    && ! $perms->canReadAllBusinessEmployees($user)
+                    && ! $this->employeeRowBelongsToUser($row, $user)) {
+                    throw new AuthorizationException('Staff users may only sync their own employee record.');
+                }
+            }
             if (in_array($table, ['stock_balances', 'storage_locations'], true)
                 && strtoupper((string) $user->role) === 'STAFF') {
                 $this->assertStaffStockOrLocationAccess($user, $table, $businessId, $fields, $row);
@@ -1680,26 +2300,48 @@ class SyncController extends Controller
         throw new AuthorizationException('The sync record has no verifiable business or system scope.');
     }
 
+    /** @param array<string, mixed> $incomingFields @param array<string, mixed> $rawFields */
     private function authorizeSyncWrite(
         Request $request,
         string $table,
         string $id,
         array $incomingFields,
         ?object $existing,
+        string $action = 'update',
+        ?string $collection = null,
+        array $rawFields = [],
     ): void {
+        $collectionName = $collection ?? $table;
+        if (in_array($collectionName, self::PROTECTED_NON_SYNC_COLLECTIONS, true)
+            || in_array($table, self::PROTECTED_NON_SYNC_COLLECTIONS, true)) {
+            throw new AuthorizationException("Collection '{$collectionName}' cannot be modified via sync.");
+        }
+
         $user = $this->authenticatedUser($request);
+        $perms = new EmployeePermissionService;
+
         if ($table === 'users') {
+            if ($perms->isRoleRestrictedForSyncCollection($user, 'users', $action)) {
+                throw new AuthorizationException('Your role does not permit modifying user records via sync.');
+            }
             $targetUserId = (string) ($incomingFields['uid'] ?? $id);
             if (! $user->isAdmin() && ($targetUserId !== (string) $user->id || $id !== (string) $user->id)) {
                 throw new AuthorizationException('Users may only sync their own user record.');
             }
             if (! $user->isAdmin()) {
-                foreach (['role', 'status', 'isDeleted'] as $protectedField) {
-                    if (array_key_exists($protectedField, $incomingFields)) {
-                        throw new AuthorizationException('User sync cannot change account access fields.');
-                    }
+                $this->assertNoForbiddenKeysRecursively(
+                    $incomingFields,
+                    self::USER_FORBIDDEN_SYNC_KEYS,
+                    'User sync cannot change account access fields.'
+                );
+                if ($rawFields !== []) {
+                    $this->assertNoForbiddenKeysRecursively(
+                        $rawFields,
+                        self::USER_FORBIDDEN_SYNC_KEYS,
+                        'User sync cannot change account access fields.'
+                    );
                 }
-                $incomingBusinessId = $incomingFields['businessId'] ?? null;
+                $incomingBusinessId = $incomingFields['businessId'] ?? $incomingFields['business_id'] ?? null;
                 if ($incomingBusinessId !== null && (string) $incomingBusinessId !== (string) ($user->business_id ?? '')) {
                     throw new AuthorizationException('User sync cannot change the authorized business.');
                 }
@@ -1712,11 +2354,46 @@ class SyncController extends Controller
             throw new AuthorizationException('System-wide sync data is read-only for business users.');
         }
 
+        if ($table === 'employees') {
+            if ($perms->isStaff($user)) {
+                if ($action !== 'update') {
+                    throw new AuthorizationException('Staff accounts cannot create or delete employee records via sync.');
+                }
+                if (! $perms->isAuthorizedForSyncWrite($user, 'employees', 'update')) {
+                    throw new AuthorizationException('You do not have permission to modify employee records via sync.');
+                }
+                if ($this->targetsSelfEmployee($user, $id, $incomingFields, $existing)) {
+                    throw new AuthorizationException('Staff accounts cannot modify their own employee record via sync.');
+                }
+                $this->assertNoForbiddenKeysRecursively(
+                    $incomingFields,
+                    self::EMPLOYEE_FORBIDDEN_SYNC_KEYS,
+                    'Staff accounts cannot modify employee authorization, role, or assignment fields via sync.'
+                );
+                if ($rawFields !== []) {
+                    $this->assertNoForbiddenKeysRecursively(
+                        $rawFields,
+                        self::EMPLOYEE_FORBIDDEN_SYNC_KEYS,
+                        'Staff accounts cannot modify employee authorization, role, or assignment fields via sync.'
+                    );
+                }
+            } elseif (! $user->isAdmin()) {
+                $incomingRole = strtoupper((string) ($incomingFields['role'] ?? ''));
+                if ($incomingRole !== '' && in_array($incomingRole, ['ADMIN', 'SUPER_ADMIN', 'DEVELOPER', 'SUPER_USER'], true)) {
+                    throw new AuthorizationException('Platform roles cannot be assigned via sync.');
+                }
+            }
+        } elseif ($perms->isStaff($user)) {
+            if (! $perms->isAuthorizedForSyncWrite($user, $collectionName, $action)) {
+                throw new AuthorizationException('You do not have permission to write to this sync collection.');
+            }
+        }
+
         $existingFields = $existing ? $this->payloadFields($existing) : [];
         $existingBusinessId = $table === 'businesses'
             ? (string) ($existing->id ?? '')
             : (string) ($existing->business_id ?? $existingFields['businessId'] ?? '');
-        $incomingBusinessId = (string) ($incomingFields['businessId'] ?? '');
+        $incomingBusinessId = (string) ($incomingFields['businessId'] ?? $incomingFields['business_id'] ?? '');
         if ($existingBusinessId !== '' && $incomingBusinessId !== '' && $existingBusinessId !== $incomingBusinessId) {
             throw new AuthorizationException('A sync write cannot transfer a record between businesses.');
         }
@@ -1742,7 +2419,7 @@ class SyncController extends Controller
 
                 return;
             }
-            $outletId = $incomingFields['outletId'] ?? $existingFields['outletId'] ?? $existing->outlet_id ?? null;
+            $outletId = $incomingFields['outletId'] ?? $incomingFields['outlet_id'] ?? $existingFields['outletId'] ?? $existing->outlet_id ?? null;
             if (is_string($outletId) && $outletId !== '') {
                 $this->assertOutletAccess($user, $outletId, $businessId);
             }
@@ -1756,6 +2433,18 @@ class SyncController extends Controller
             }
 
             return;
+        }
+
+        if ($action === 'delete' && $existing === null) {
+            $outletId = $incomingFields['outletId'] ?? $incomingFields['outlet_id'] ?? null;
+            $authorizedBusinessIds = $user->accessibleBusinessIds();
+            if ($user->isAdmin() || $authorizedBusinessIds !== []) {
+                if (is_string($outletId) && $outletId !== '' && ! $user->isAdmin()) {
+                    $this->assertOutletAccess($user, $outletId, null);
+                }
+
+                return;
+            }
         }
 
         if (! $user->isAdmin()) {
@@ -1887,6 +2576,120 @@ class SyncController extends Controller
             && strtoupper((string) $user->role) === 'STAFF') {
             $this->applyStaffOutletLocationScope($user, $query, $table, $allowedBusinessIds);
         }
+
+        if ($table === 'employees') {
+            $perms = new EmployeePermissionService;
+            if ($perms->isStaff($user) && ! $perms->canReadAllBusinessEmployees($user)) {
+                $this->scopeEmployeeQueryToSelf($query, $user, $hasPayload);
+            }
+        }
+    }
+
+    /** @return array<string, string> */
+    private function extractRequestScopeFields(Request $request): array
+    {
+        $fields = [];
+        $businessId = $request->input('business_id') ?? $request->input('businessId');
+        if (is_string($businessId) && $businessId !== '') {
+            $fields['businessId'] = $businessId;
+        }
+        $outletId = $request->input('outlet_id') ?? $request->input('outletId');
+        if (is_string($outletId) && $outletId !== '') {
+            $fields['outletId'] = $outletId;
+        }
+
+        return $fields;
+    }
+
+    /**
+     * @param  list<string>  $forbiddenNormalizedKeys
+     */
+    private function assertNoForbiddenKeysRecursively(mixed $data, array $forbiddenNormalizedKeys, string $message): void
+    {
+        if (! is_array($data)) {
+            return;
+        }
+
+        foreach ($data as $key => $value) {
+            if (is_string($key)) {
+                $normalizedKey = strtolower((string) preg_replace('/[^a-zA-Z0-9]/', '', $key));
+                if ($normalizedKey !== '' && in_array($normalizedKey, $forbiddenNormalizedKeys, true)) {
+                    throw new AuthorizationException($message);
+                }
+            }
+            if (is_array($value)) {
+                $this->assertNoForbiddenKeysRecursively($value, $forbiddenNormalizedKeys, $message);
+            }
+        }
+    }
+
+    /** @param array<string, mixed> $incomingFields */
+    private function targetsSelfEmployee(User $user, string $id, array $incomingFields, ?object $existing): bool
+    {
+        if ((string) $id === (string) $user->id) {
+            return true;
+        }
+
+        if ($existing !== null && $this->employeeRowBelongsToUser($existing, $user)) {
+            return true;
+        }
+
+        $incomingUid = $incomingFields['uid'] ?? null;
+
+        return is_string($incomingUid) && $incomingUid !== '' && $incomingUid === (string) $user->id;
+    }
+
+    private function employeeRowBelongsToUser(object $row, User $user): bool
+    {
+        $fields = $this->payloadFields($row);
+        $empUid = (string) ($fields['uid'] ?? '');
+
+        return $empUid !== '' && $empUid === (string) $user->id;
+    }
+
+    private function scopeEmployeeQueryToSelf(Builder $query, User $user, bool $hasPayload): void
+    {
+        if (! $hasPayload) {
+            $query->whereRaw('1 = 0');
+
+            return;
+        }
+
+        $uidJson = $this->payloadValueExpression('uid');
+        $query->whereRaw("{$uidJson} = ?", [(string) $user->id]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $rawFields
+     * @return array<string, mixed>
+     */
+    private function sanitizeSyncDocumentFields(string $table, User $user, array $rawFields): array
+    {
+        if (! in_array($table, ['users', 'employees'], true)) {
+            return $rawFields;
+        }
+
+        foreach (['password', 'pin', 'pinHash', 'rememberToken', 'remember_token'] as $secretKey) {
+            unset($rawFields[$secretKey]);
+        }
+
+        if ($table === 'employees') {
+            $perms = new EmployeePermissionService;
+            if ($perms->isStaff($user)
+                && ! $perms->isAuthorized($user, [
+                    'salary.view', 'salary.manage', 'SALARY_VIEW', 'SALARY_MANAGE',
+                    'staff_salary', 'staff.manage',
+                ])) {
+                foreach ([
+                    'bankAccount', 'bankAccountNumber', 'ifscCode',
+                    'panNumber', 'aadhaarNumber', 'salary', 'baseSalary', 'ctc',
+                ] as $sensitiveKey) {
+                    unset($rawFields[$sensitiveKey]);
+                }
+            }
+        }
+
+        return $rawFields;
     }
 
     /**

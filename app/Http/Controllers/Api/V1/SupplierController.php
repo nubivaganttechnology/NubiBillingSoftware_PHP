@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Services\ApiIdempotencyService;
+use App\Services\IdempotencyAbortResponseException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -333,6 +335,7 @@ class SupplierController extends Controller
             'payment_terms_days' => 'nullable|integer|min:0',
             'opening_balance' => 'nullable|integer|min:0',
             'preferred' => 'nullable|boolean',
+            'idempotency_key' => 'nullable|string|max:120',
         ]);
 
         $businessId = $validated['business_id'];
@@ -340,8 +343,10 @@ class SupplierController extends Controller
         if ($user && ! $user->canAccessBusiness($businessId)) {
             return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
         }
+        $userId = (string) ($user?->id ?? 'SYSTEM');
         $name = trim($validated['name']);
         $mobile = ! empty($validated['mobile']) ? preg_replace('/\D/', '', $validated['mobile']) : (! empty($validated['phone']) ? preg_replace('/\D/', '', $validated['phone']) : null);
+        $whatsapp = ! empty($validated['whatsapp']) ? preg_replace('/\D/', '', (string) $validated['whatsapp']) : null;
         $gstin = ! empty($validated['gstin']) ? strtoupper(trim($validated['gstin'])) : null;
         $email = ! empty($validated['email']) ? strtolower(trim($validated['email'])) : null;
         $pan = ! empty($validated['pan']) ? strtoupper(trim($validated['pan'])) : null;
@@ -350,216 +355,260 @@ class SupplierController extends Controller
         $paymentTerms = (int) ($validated['payment_terms_days'] ?? 0);
         $openingBalance = (int) ($validated['opening_balance'] ?? 0);
         $preferred = (bool) ($validated['preferred'] ?? false);
+        $upiId = ! empty($validated['upi_id']) ? trim((string) $validated['upi_id']) : null;
+        $stateCode = ! empty($validated['state_code']) ? trim((string) $validated['state_code']) : null;
+        $supplierType = ! empty($validated['supplier_type']) ? trim((string) $validated['supplier_type']) : 'Supplier';
+        $address = ! empty($validated['address']) ? trim((string) $validated['address']) : null;
 
-        // Check duplicate name or GSTIN within this business
-        $businessSupplierIds = DB::table('supplier_businesses')
-            ->where('business_id', $businessId)
-            ->where('is_deleted', 0)
-            ->pluck('payload')
-            ->map(function ($p) {
-                $d = json_decode((string) $p, true) ?: [];
-
-                return $d['fields']['supplierId'] ?? null;
-            })
-            ->filter()
-            ->values()
-            ->all();
-
-        $existing = DB::table('suppliers')
-            ->where('is_deleted', 0)
-            ->where(function ($q) use ($businessId, $businessSupplierIds) {
-                $q->where('business_id', $businessId);
-                if (! empty($businessSupplierIds)) {
-                    $q->orWhereIn('id', $businessSupplierIds);
-                }
-            })
-            ->where(function ($q) use ($name, $gstin, $mobile) {
-                $q->whereRaw("LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.name'))) = ?", [strtolower($name)]);
-                if ($gstin) {
-                    $q->orWhereRaw("UPPER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.gstin'))) = ?", [$gstin]);
-                }
-                if ($mobile) {
-                    $q->orWhereRaw("JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.mobile')) = ?", [$mobile]);
-                }
-            })
-            ->first();
-
-        if ($existing) {
-            return ApiResponse::error(
-                'A supplier with this name, GSTIN, or contact number already exists.',
-                422,
-                ['name' => ['A supplier with this name, GSTIN, or contact number already exists.']],
-                'VALIDATION_FAILED'
-            );
-        }
-
-        $supplierId = 'SUP-'.strtoupper(Str::random(32));
-        $supplierBusinessId = "{$supplierId}_{$businessId}";
-        $now = now()->toIso8601String();
-        $dbNow = now();
-        $userId = $request->user()?->id ?? 'SYSTEM';
-
-        $supplierFields = [
-            'supplierId' => $supplierId,
-            'tenantId' => $userId,
-            'ownerUid' => $userId,
-            'name' => $name,
-            'contactName' => $contactPerson,
+        $idempotencyService = app(ApiIdempotencyService::class);
+        $idempotencyKey = $idempotencyService->resolveKey($request);
+        $canonicalPayload = [
+            'business_id' => $businessId,
+            'name' => strtolower($name),
+            'contact_person' => $contactPerson !== null ? trim((string) $contactPerson) : null,
             'mobile' => $mobile,
-            'whatsapp' => $validated['whatsapp'] ?? null,
+            'whatsapp' => $whatsapp,
             'email' => $email,
-            'upiId' => $validated['upi_id'] ?? null,
+            'upi_id' => $upiId,
             'gstin' => $gstin,
             'pan' => $pan,
-            'stateCode' => $validated['state_code'] ?? null,
-            'supplierType' => $validated['supplier_type'] ?? 'Supplier',
-            'address' => $validated['address'] ?? null,
-            'status' => 'ACTIVE',
-            'createdAt' => $now,
-            'createdBy' => $userId,
-            'updatedAt' => $now,
-            'updatedBy' => $userId,
-        ];
-
-        $relationFields = [
-            'supplierBusinessId' => $supplierBusinessId,
-            'tenantId' => $userId,
-            'ownerUid' => $userId,
-            'supplierId' => $supplierId,
-            'businessId' => $businessId,
-            'creditLimit' => $creditLimit,
-            'paymentTerms' => $paymentTerms,
-            'openingBalance' => $openingBalance,
+            'state_code' => $stateCode,
+            'supplier_type' => $supplierType,
+            'address' => $address,
+            'credit_limit' => $creditLimit,
+            'payment_terms_days' => $paymentTerms,
+            'opening_balance' => $openingBalance,
             'preferred' => $preferred,
-            'status' => 'ACTIVE',
-            'createdAt' => $now,
-            'createdBy' => $userId,
-            'updatedAt' => $now,
-            'updatedBy' => $userId,
         ];
 
-        $balanceFields = [
-            'supplierBusinessId' => $supplierBusinessId,
-            'tenantId' => $userId,
-            'ownerUid' => $userId,
-            'businessId' => $businessId,
-            'supplierId' => $supplierId,
-            'totalPayable' => $openingBalance,
-            'unallocatedAdvance' => 0,
-            'unallocatedReturnCredit' => 0,
-            'unallocatedSupplierCredit' => 0,
-            'updatedAt' => $now,
-        ];
+        return $idempotencyService->execute(
+            userId: $userId,
+            businessId: (string) $businessId,
+            operation: 'supplier_create',
+            idempotencyKey: $idempotencyKey,
+            canonicalPayload: $canonicalPayload,
+            callback: function () use (
+                $businessId,
+                $userId,
+                $name,
+                $mobile,
+                $whatsapp,
+                $gstin,
+                $email,
+                $pan,
+                $contactPerson,
+                $creditLimit,
+                $paymentTerms,
+                $openingBalance,
+                $preferred,
+                $upiId,
+                $stateCode,
+                $supplierType,
+                $address
+            ): array {
+                // Check duplicate name or GSTIN within this business
+                $businessSupplierIds = DB::table('supplier_businesses')
+                    ->where('business_id', $businessId)
+                    ->where('is_deleted', 0)
+                    ->pluck('payload')
+                    ->map(function ($p) {
+                        $d = json_decode((string) $p, true) ?: [];
 
-        DB::transaction(function () use (
-            $supplierId,
-            $supplierBusinessId,
-            $businessId,
-            $supplierFields,
-            $relationFields,
-            $balanceFields,
-            $openingBalance,
-            $now,
-            $dbNow,
-            $userId
-        ) {
-            // 1. Insert into suppliers
-            DB::table('suppliers')->insert([
-                'id' => $supplierId,
-                'document_path' => "suppliers/{$supplierId}",
-                'business_id' => $businessId,
-                'outlet_id' => '',
-                'status' => 'ACTIVE',
-                'created_at' => $dbNow,
-                'updated_at' => $dbNow,
-                'is_deleted' => 0,
-                'payload' => json_encode(['fields' => $supplierFields]),
-            ]);
+                        return $d['fields']['supplierId'] ?? null;
+                    })
+                    ->filter()
+                    ->values()
+                    ->all();
 
-            // 2. Insert into supplier_businesses
-            DB::table('supplier_businesses')->insert([
-                'id' => $supplierBusinessId,
-                'document_path' => "supplier_businesses/{$supplierBusinessId}",
-                'business_id' => $businessId,
-                'outlet_id' => '',
-                'status' => 'ACTIVE',
-                'created_at' => $dbNow,
-                'updated_at' => $dbNow,
-                'is_deleted' => 0,
-                'payload' => json_encode(['fields' => $relationFields]),
-            ]);
+                $existing = DB::table('suppliers')
+                    ->where('is_deleted', 0)
+                    ->where(function ($q) use ($businessId, $businessSupplierIds) {
+                        $q->where('business_id', $businessId);
+                        if (! empty($businessSupplierIds)) {
+                            $q->orWhereIn('id', $businessSupplierIds);
+                        }
+                    })
+                    ->where(function ($q) use ($name, $gstin, $mobile) {
+                        $q->whereRaw("LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.name'))) = ?", [strtolower($name)]);
+                        if ($gstin) {
+                            $q->orWhereRaw("UPPER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.gstin'))) = ?", [$gstin]);
+                        }
+                        if ($mobile) {
+                            $q->orWhereRaw("JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.mobile')) = ?", [$mobile]);
+                        }
+                    })
+                    ->first();
 
-            // 3. Insert into supplier_balances
-            DB::table('supplier_balances')->insert([
-                'id' => $supplierBusinessId,
-                'document_path' => "supplier_balances/{$supplierBusinessId}",
-                'business_id' => $businessId,
-                'outlet_id' => '',
-                'status' => 'ACTIVE',
-                'created_at' => $dbNow,
-                'updated_at' => $dbNow,
-                'is_deleted' => 0,
-                'payload' => json_encode(['fields' => $balanceFields]),
-            ]);
+                if ($existing) {
+                    throw new IdempotencyAbortResponseException(ApiResponse::error(
+                        'A supplier with this name, GSTIN, or contact number already exists.',
+                        422,
+                        ['name' => ['A supplier with this name, GSTIN, or contact number already exists.']],
+                        'VALIDATION_FAILED'
+                    ));
+                }
 
-            // 4. Ledger opening balance entry if applicable
-            if ($openingBalance > 0) {
-                $ledgerId = "OPENING_{$supplierBusinessId}";
-                $ledgerFields = [
-                    'ledgerEntryId' => $ledgerId,
-                    'tenantId' => $userId,
-                    'businessId' => $businessId,
-                    'supplierBusinessId' => $supplierBusinessId,
+                $supplierId = 'SUP-'.strtoupper(Str::random(32));
+                $supplierBusinessId = "{$supplierId}_{$businessId}";
+                $now = now()->toIso8601String();
+                $dbNow = now();
+
+                $supplierFields = [
                     'supplierId' => $supplierId,
-                    'entryType' => 'OPENING_BALANCE',
-                    'referenceType' => 'OPENING_BALANCE',
-                    'referenceId' => $supplierBusinessId,
-                    'debit' => 0,
-                    'credit' => $openingBalance,
-                    'transactionDate' => $now,
+                    'tenantId' => $userId,
+                    'ownerUid' => $userId,
+                    'name' => $name,
+                    'contactName' => $contactPerson,
+                    'mobile' => $mobile,
+                    'whatsapp' => $whatsapp,
+                    'email' => $email,
+                    'upiId' => $upiId,
+                    'gstin' => $gstin,
+                    'pan' => $pan,
+                    'stateCode' => $stateCode,
+                    'supplierType' => $supplierType,
+                    'address' => $address,
+                    'status' => 'ACTIVE',
                     'createdAt' => $now,
                     'createdBy' => $userId,
-                    'isReversal' => false,
+                    'updatedAt' => $now,
+                    'updatedBy' => $userId,
                 ];
 
-                DB::table('supplier_ledger_entries')->insert([
-                    'id' => $ledgerId,
-                    'document_path' => "supplier_ledger_entries/{$ledgerId}",
+                $relationFields = [
+                    'supplierBusinessId' => $supplierBusinessId,
+                    'tenantId' => $userId,
+                    'ownerUid' => $userId,
+                    'supplierId' => $supplierId,
+                    'businessId' => $businessId,
+                    'creditLimit' => $creditLimit,
+                    'paymentTerms' => $paymentTerms,
+                    'openingBalance' => $openingBalance,
+                    'preferred' => $preferred,
+                    'status' => 'ACTIVE',
+                    'createdAt' => $now,
+                    'createdBy' => $userId,
+                    'updatedAt' => $now,
+                    'updatedBy' => $userId,
+                ];
+
+                $balanceFields = [
+                    'supplierBusinessId' => $supplierBusinessId,
+                    'tenantId' => $userId,
+                    'ownerUid' => $userId,
+                    'businessId' => $businessId,
+                    'supplierId' => $supplierId,
+                    'totalPayable' => $openingBalance,
+                    'unallocatedAdvance' => 0,
+                    'unallocatedReturnCredit' => 0,
+                    'unallocatedSupplierCredit' => 0,
+                    'updatedAt' => $now,
+                ];
+
+                // 1. Insert into suppliers
+                DB::table('suppliers')->insert([
+                    'id' => $supplierId,
+                    'document_path' => "suppliers/{$supplierId}",
                     'business_id' => $businessId,
                     'outlet_id' => '',
-                    'status' => 'POSTED',
+                    'status' => 'ACTIVE',
                     'created_at' => $dbNow,
                     'updated_at' => $dbNow,
                     'is_deleted' => 0,
-                    'payload' => json_encode(['fields' => $ledgerFields]),
+                    'payload' => json_encode(['fields' => $supplierFields]),
                 ]);
+
+                // 2. Insert into supplier_businesses
+                DB::table('supplier_businesses')->insert([
+                    'id' => $supplierBusinessId,
+                    'document_path' => "supplier_businesses/{$supplierBusinessId}",
+                    'business_id' => $businessId,
+                    'outlet_id' => '',
+                    'status' => 'ACTIVE',
+                    'created_at' => $dbNow,
+                    'updated_at' => $dbNow,
+                    'is_deleted' => 0,
+                    'payload' => json_encode(['fields' => $relationFields]),
+                ]);
+
+                // 3. Insert into supplier_balances
+                DB::table('supplier_balances')->insert([
+                    'id' => $supplierBusinessId,
+                    'document_path' => "supplier_balances/{$supplierBusinessId}",
+                    'business_id' => $businessId,
+                    'outlet_id' => '',
+                    'status' => 'ACTIVE',
+                    'created_at' => $dbNow,
+                    'updated_at' => $dbNow,
+                    'is_deleted' => 0,
+                    'payload' => json_encode(['fields' => $balanceFields]),
+                ]);
+
+                // 4. Ledger opening balance entry if applicable
+                if ($openingBalance > 0) {
+                    $ledgerId = "OPENING_{$supplierBusinessId}";
+                    $ledgerFields = [
+                        'ledgerEntryId' => $ledgerId,
+                        'tenantId' => $userId,
+                        'businessId' => $businessId,
+                        'supplierBusinessId' => $supplierBusinessId,
+                        'supplierId' => $supplierId,
+                        'entryType' => 'OPENING_BALANCE',
+                        'referenceType' => 'OPENING_BALANCE',
+                        'referenceId' => $supplierBusinessId,
+                        'debit' => 0,
+                        'credit' => $openingBalance,
+                        'transactionDate' => $now,
+                        'createdAt' => $now,
+                        'createdBy' => $userId,
+                        'isReversal' => false,
+                    ];
+
+                    DB::table('supplier_ledger_entries')->insert([
+                        'id' => $ledgerId,
+                        'document_path' => "supplier_ledger_entries/{$ledgerId}",
+                        'business_id' => $businessId,
+                        'outlet_id' => '',
+                        'status' => 'POSTED',
+                        'created_at' => $dbNow,
+                        'updated_at' => $dbNow,
+                        'is_deleted' => 0,
+                        'payload' => json_encode(['fields' => $ledgerFields]),
+                    ]);
+                }
+
+                $data = [
+                    'supplierId' => $supplierId,
+                    'tenantId' => $userId,
+                    'businessId' => $businessId,
+                    'name' => $name,
+                    'contactPerson' => $contactPerson,
+                    'mobile' => $mobile,
+                    'whatsapp' => $whatsapp,
+                    'email' => $email,
+                    'upiId' => $upiId,
+                    'gstin' => $gstin,
+                    'pan' => $pan,
+                    'stateCode' => $stateCode,
+                    'supplierType' => $supplierType,
+                    'address' => $address,
+                    'creditLimit' => $creditLimit,
+                    'paymentTerms' => $paymentTerms,
+                    'paymentTermsDays' => $paymentTerms,
+                    'openingBalance' => $openingBalance,
+                    'preferred' => $preferred,
+                    'totalPayable' => $openingBalance,
+                    'unallocatedAdvance' => 0,
+                    'status' => 'ACTIVE',
+                ];
+
+                return [
+                    'resource_id' => $supplierId,
+                    'data' => ['supplier' => $data],
+                    'message' => 'Supplier created successfully.',
+                ];
             }
-        });
-
-        $data = [
-            'supplierId' => $supplierId,
-            'businessId' => $businessId,
-            'name' => $name,
-            'contactPerson' => $contactPerson,
-            'mobile' => $mobile,
-            'email' => $email,
-            'upiId' => $validated['upi_id'] ?? null,
-            'gstin' => $gstin,
-            'pan' => $pan,
-            'stateCode' => $validated['state_code'] ?? null,
-            'supplierType' => $validated['supplier_type'] ?? 'Supplier',
-            'address' => $validated['address'] ?? null,
-            'creditLimit' => $creditLimit,
-            'paymentTerms' => $paymentTerms,
-            'paymentTermsDays' => $paymentTerms,
-            'openingBalance' => $openingBalance,
-            'preferred' => $preferred,
-            'totalPayable' => $openingBalance,
-            'unallocatedAdvance' => 0,
-            'status' => 'ACTIVE',
-        ];
-
-        return ApiResponse::success(['supplier' => $data], 'Supplier created successfully.', 201);
+        );
     }
 
     /**

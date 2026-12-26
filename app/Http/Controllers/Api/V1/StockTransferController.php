@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Jobs\SendFcmNotificationJob;
 use App\Services\InventoryStockService;
 use App\Services\UnitConversionService;
 use Illuminate\Http\JsonResponse;
@@ -617,6 +618,24 @@ class StockTransferController extends Controller
             ? "Stock transfer {$createdTransfers[0]['transferNumber']} dispatched (In Transit)."
             : "{$count} stock transfer receipts dispatched (In Transit).";
 
+        $firstTransfer = $createdTransfers[0];
+        SendFcmNotificationJob::dispatch(
+            null,
+            null,
+            'Stock Transfer Dispatched',
+            $count === 1
+                ? "Transfer {$firstTransfer['transferNumber']} sent from {$firstTransfer['sourceLocationName']} to {$firstTransfer['destinationLocationName']}."
+                : "{$count} stock transfers dispatched and in transit.",
+            [
+                'target_screen' => 'godowns',
+                'type' => 'stock_transfer_dispatched',
+                'transfer_id' => (string) ($firstTransfer['transferId'] ?? ''),
+                'transfer_number' => (string) ($firstTransfer['transferNumber'] ?? ''),
+                'business_id' => (string) $businessId,
+            ],
+            (string) $businessId
+        );
+
         return ApiResponse::success([
             'transfer' => $createdTransfers[0],
             'transfers' => $createdTransfers,
@@ -1093,6 +1112,21 @@ class StockTransferController extends Controller
             }
             DB::table('stock_transfers')->where('id', $id)->update($trfUpdate);
 
+            SendFcmNotificationJob::dispatch(
+                null,
+                null,
+                'Stock Transfer Received',
+                "Transfer {$transferNumber} received into {$destName} by {$userName}.",
+                [
+                    'target_screen' => 'godowns',
+                    'type' => 'stock_transfer_received',
+                    'transfer_id' => (string) $id,
+                    'transfer_number' => $transferNumber,
+                    'business_id' => (string) $businessId,
+                ],
+                (string) $businessId
+            );
+
             return ApiResponse::success([
                 'transfer' => $fields,
             ], "Transfer {$transferNumber} received into {$destName}.");
@@ -1262,6 +1296,21 @@ class StockTransferController extends Controller
                     'fields' => $fields,
                 ]),
             ]);
+
+            SendFcmNotificationJob::dispatch(
+                null,
+                null,
+                'Stock Transfer Cancelled',
+                "Transfer {$transferNumber} was cancelled by {$userName}. Reason: {$reason}.",
+                [
+                    'target_screen' => 'godowns',
+                    'type' => 'stock_transfer_cancelled',
+                    'transfer_id' => (string) $id,
+                    'transfer_number' => $transferNumber,
+                    'business_id' => (string) $businessId,
+                ],
+                (string) $businessId
+            );
 
             return ApiResponse::success([
                 'transfer' => $fields,

@@ -2,18 +2,57 @@
 
 namespace App\Services\DataTransfer;
 
+use App\Services\PasswordSecurityService;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
 
 class MySqlImportService
 {
+    /** Security-sensitive tables that must never be cleared or overwritten via data-transfer restore. */
+    private const PROTECTED_SECURITY_TABLES = [
+        'personal_access_tokens',
+        'password_reset_tokens',
+        'email_otps',
+        'sessions',
+        'license_signing_keys',
+        'business_license_tokens',
+        'payment_gateway_configs',
+        'gateway_webhook_events',
+        'business_subscriptions',
+        'business_subscription_features',
+        'business_subscription_limits',
+        'business_feature_entitlements',
+        'business_limit_overrides',
+        'subscription_payments',
+        'subscription_payment_events',
+        'subscription_payment_attempts',
+        'subscription_audit_logs',
+        'app_remote_feature_flags',
+        'app_user_feature_overrides',
+        'roles',
+        'permissions',
+        'migrations',
+        'cache',
+        'cache_locks',
+        'jobs',
+        'job_batches',
+        'failed_jobs',
+    ];
+
+    /** Platform roles that must never be granted or overwritten via backup restore imports. */
+    private const PLATFORM_PRIVILEGED_ROLES = [
+        'ADMIN',
+        'SUPER_ADMIN',
+        'DEVELOPER',
+        'SUPER_USER',
+    ];
+
     public function __construct(
         private readonly UserDataScopeResolver $scopeResolver,
     ) {}
 
     /**
-     * Prepare a whole-DB clean restore (truncating non-system tables) when explicitly requested.
+     * Prepare a whole-DB clean restore (clearing non-protected operational tables inside a transaction).
      *
      * @param  list<string>|null  $tables
      * @return array<string, mixed>
@@ -24,20 +63,22 @@ class MySqlImportService
         $allowedNames = array_column($discovered, 'name');
         $targetTables = $tables ? array_values(array_intersect($tables, $allowedNames)) : $allowedNames;
 
-        // Avoid clearing users/personal_access_tokens mid-session unless user explicitly targets them;
-        // keep current superuser session token intact by skipping personal_access_tokens and sessions by default.
-        $targetTables = array_values(array_diff($targetTables, ['migrations', 'sessions', 'personal_access_tokens']));
+        // Protect user accounts and platform licensing/payment/session/credential tables from destructive clean replace.
+        $protectedFromClean = array_merge(self::PROTECTED_SECURITY_TABLES, ['users']);
+        $targetTables = array_values(array_diff($targetTables, $protectedFromClean));
 
         $driver = DB::connection()->getDriverName();
         $cleared = 0;
 
         $this->withForeignKeysDisabled($driver, function () use ($targetTables, &$cleared): void {
-            foreach (array_reverse($targetTables) as $table) {
-                if (Schema::hasTable($table)) {
-                    DB::table($table)->delete();
-                    $cleared++;
+            DB::transaction(function () use ($targetTables, &$cleared): void {
+                foreach (array_reverse($targetTables) as $table) {
+                    if (Schema::hasTable($table)) {
+                        DB::table($table)->delete();
+                        $cleared++;
+                    }
                 }
-            }
+            });
         });
 
         return [
@@ -63,11 +104,12 @@ class MySqlImportService
         if (! Schema::hasTable($table)) {
             throw new \InvalidArgumentException("Table '$table' does not exist.");
         }
-        if (in_array($table, UserDataScopeResolver::NEVER_EXPORT_TABLES, true)) {
-            throw new \InvalidArgumentException("Credential/session table '$table' cannot be imported.");
+        if (in_array($table, UserDataScopeResolver::NEVER_EXPORT_TABLES, true)
+            || in_array($table, self::PROTECTED_SECURITY_TABLES, true)) {
+            throw new \InvalidArgumentException("Security or credential table '$table' cannot be modified via data transfer import.");
         }
-        if (in_array($table, UserDataScopeResolver::SYSTEM_TABLES, true) && $scope === 'user') {
-            throw new \InvalidArgumentException("System table '$table' cannot be modified in user scope.");
+        if (in_array($table, UserDataScopeResolver::SYSTEM_TABLES, true)) {
+            throw new \InvalidArgumentException("System table '$table' cannot be modified via data transfer import.");
         }
 
         $foreignPolicy = strtolower((string) ($options['foreign_row_policy'] ?? 'skip')); // skip | fail
@@ -202,9 +244,9 @@ class MySqlImportService
         $this->withForeignKeysDisabled($driver, function () use (
             $statements,
             $scope,
+            $targetUserId,
             &$userScope,
             $foreignPolicy,
-            $driver,
             &$executed,
             &$processedRows,
             &$skipped,
@@ -213,9 +255,9 @@ class MySqlImportService
             DB::transaction(function () use (
                 $statements,
                 $scope,
+                $targetUserId,
                 &$userScope,
                 $foreignPolicy,
-                $driver,
                 &$executed,
                 &$processedRows,
                 &$skipped,
@@ -227,15 +269,25 @@ class MySqlImportService
                         continue;
                     }
 
-                    // Exported per-user SQL backups include CREATE TABLE IF NOT EXISTS DDL;
-                    // skip benign table DDL cleanly so re-uploading an exported SQL file succeeds with 0 errors.
-                    if ($scope === 'user' && preg_match('/^\s*CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\b/i', $sql)) {
+                    // Skip benign CREATE TABLE IF NOT EXISTS DDL for non-protected existing tables when free of stacked statements.
+                    if (preg_match('/^\s*CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`?([A-Za-z0-9_]+)`?\s*\(/i', $sql, $ddlMatch)) {
+                        $ddlTable = $ddlMatch[1];
+                        if ($this->hasUnquotedMultiStatement($sql)
+                            || in_array($ddlTable, self::PROTECTED_SECURITY_TABLES, true)
+                            || in_array($ddlTable, UserDataScopeResolver::NEVER_EXPORT_TABLES, true)) {
+                            $errors[] = [
+                                'statement_index' => $idx,
+                                'error' => 'Statement rejected by safety guard for current scope.',
+                            ];
+
+                            continue;
+                        }
                         $skipped++;
 
                         continue;
                     }
 
-                    if ($this->isForbiddenSql($sql, $scope)) {
+                    if ($this->hasUnquotedMultiStatement($sql) || $this->isForbiddenSql($sql, $scope)) {
                         $errors[] = [
                             'statement_index' => $idx,
                             'error' => 'Statement rejected by safety guard for current scope.',
@@ -244,35 +296,27 @@ class MySqlImportService
                         continue;
                     }
 
-                    // Skip MySQL session SET statements cleanly on SQLite or harmless comment lines
-                    if (preg_match('/^SET\s+/i', $sql)) {
-                        if ($driver === 'mysql' || $driver === 'mariadb') {
-                            DB::unprepared($sql);
-                        }
-                        $executed++;
+                    // Never pass SET or arbitrary SQL to DB::unprepared(). Both user and whole_db SQL
+                    // imports strictly parse and validate INSERT / REPLACE row statements only.
+                    $parsed = $this->parseInsertStatement($sql);
+                    if ($parsed === null) {
+                        $errors[] = [
+                            'statement_index' => $idx,
+                            'error' => 'SQL import only permits validated INSERT / REPLACE statements.',
+                        ];
 
                         continue;
                     }
 
-                    if ($scope === 'user') {
-                        $parsed = $this->parseInsertStatement($sql);
-                        if ($parsed === null) {
-                            $errors[] = [
-                                'statement_index' => $idx,
-                                'error' => 'User-scoped SQL import only permits INSERT / REPLACE statements.',
-                            ];
-
-                            continue;
-                        }
-
+                    try {
                         $chunkResult = $this->importJsonChunk(
-                            'user',
-                            $userScope['userId'],
+                            $scope,
+                            $userScope !== null ? $userScope['userId'] : $targetUserId,
                             $parsed['table'],
                             $parsed['rows'],
                             [
                                 'foreign_row_policy' => $foreignPolicy,
-                                'include_staff_business' => $userScope['includeBusinessData'],
+                                'include_staff_business' => $userScope !== null ? $userScope['includeBusinessData'] : true,
                             ],
                         );
                         $processedRows += (int) $chunkResult['processed'];
@@ -281,16 +325,6 @@ class MySqlImportService
                             $errors[] = $err;
                         }
                         $executed++;
-
-                        continue;
-                    }
-
-                    // Whole-DB scope execution
-                    try {
-                        $execSql = $this->adaptSqlForDriver($sql, $driver);
-                        DB::unprepared($execSql);
-                        $executed++;
-                        $processedRows++;
                     } catch (\Throwable $e) {
                         $errors[] = [
                             'statement_index' => $idx,
@@ -323,7 +357,10 @@ class MySqlImportService
             if (! isset($validColumnSet[$col])) {
                 continue;
             }
-            if ($table === 'users' && in_array($col, ['password', 'remember_token'], true) && $val === '[REDACTED]') {
+            if ($table === 'users' && in_array($col, ['password', 'remember_token', 'two_factor_secret', 'two_factor_recovery_codes'], true)) {
+                continue;
+            }
+            if ($table === 'user_documents' && $col === 'number_encrypted' && $val === '[REDACTED]') {
                 continue;
             }
             if (is_array($val) || is_object($val)) {
@@ -342,6 +379,9 @@ class MySqlImportService
             if ($exists) {
                 $updateData = $row;
                 unset($updateData[$pk]);
+                if ($table === 'users') {
+                    unset($updateData['role'], $updateData['status'], $updateData['password'], $updateData['remember_token']);
+                }
                 if ($updateData !== []) {
                     DB::table($table)->where($pk, $row[$pk])->update($updateData);
                 }
@@ -350,8 +390,14 @@ class MySqlImportService
             }
         }
 
-        if ($table === 'users' && empty($row['password'])) {
-            $row['password'] = Hash::make(bin2hex(random_bytes(16)));
+        if ($table === 'users') {
+            $incomingRole = strtoupper((string) ($row['role'] ?? 'OWNER'));
+            if (in_array($incomingRole, self::PLATFORM_PRIVILEGED_ROLES, true)) {
+                throw new \InvalidArgumentException('Platform privileged user roles cannot be imported via data transfer.');
+            }
+            if (empty($row['password'])) {
+                $row['password'] = app(PasswordSecurityService::class)->hash(bin2hex(random_bytes(16)));
+            }
         }
 
         DB::table($table)->insert($row);
@@ -418,26 +464,35 @@ class MySqlImportService
         }
     }
 
-    private function isForbiddenSql(string $sql, string $scope): bool
+    private function hasUnquotedMultiStatement(string $sql): bool
     {
-        $forbiddenGlobal = [
-            '/^\s*DROP\s+(DATABASE|SCHEMA|USER|TRIGGER|PROCEDURE|FUNCTION|EVENT)\b/i',
-            '/^\s*CREATE\s+(DATABASE|SCHEMA|USER|TRIGGER|PROCEDURE|FUNCTION|EVENT)\b/i',
-            '/^\s*(ALTER\s+USER|GRANT|REVOKE|SHUTDOWN|FLUSH|LOAD\s+DATA|RESET)\b/i',
-            '/\bINTO\s+(OUTFILE|DUMPFILE)\b/i',
-        ];
-        foreach ($forbiddenGlobal as $pattern) {
-            if (preg_match($pattern, $sql)) {
-                return true;
+        $trimmed = rtrim($sql, "; \t\n\r\0\x0B");
+        $len = strlen($trimmed);
+        $inQuote = null;
+
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $trimmed[$i];
+            if ($inQuote !== null) {
+                if ($ch === '\\') {
+                    $i++;
+
+                    continue;
+                }
+                if ($ch === $inQuote) {
+                    if ($i + 1 < $len && $trimmed[$i + 1] === $inQuote) {
+                        $i++;
+
+                        continue;
+                    }
+                    $inQuote = null;
+                }
+
+                continue;
             }
-        }
 
-        if (preg_match('/\b(personal_access_tokens|password_reset_tokens|email_otps|sessions)\b/i', $sql)) {
-            return true;
-        }
-
-        if ($scope === 'user') {
-            if (preg_match('/^\s*(DROP|TRUNCATE|ALTER|CREATE|RENAME|DELETE)\b/i', $sql)) {
+            if ($ch === '\'' || $ch === '"') {
+                $inQuote = $ch;
+            } elseif ($ch === ';') {
                 return true;
             }
         }
@@ -445,22 +500,13 @@ class MySqlImportService
         return false;
     }
 
-    private function adaptSqlForDriver(string $sql, string $driver): string
+    private function isForbiddenSql(string $sql, string $scope): bool
     {
-        if ($driver !== 'sqlite') {
-            return $sql;
+        if (preg_match('/^\s*(DROP|TRUNCATE|ALTER|CREATE|RENAME|DELETE|UPDATE|SET|GRANT|REVOKE|SHUTDOWN|FLUSH|LOAD\s+DATA|RESET|CALL|EXECUTE|PREPARE|DEALLOCATE|USE|LOCK|UNLOCK|EXPLAIN|SHOW|DO|HANDLER)\b/i', $sql)) {
+            return true;
         }
 
-        // Convert MySQL INSERT ... ON DUPLICATE KEY UPDATE to SQLite-friendly INSERT OR REPLACE INTO when running in test SQLite
-        if (preg_match('/^\s*INSERT\s+IGNORE\s+INTO\s+/i', $sql)) {
-            $sql = preg_replace('/^\s*INSERT\s+IGNORE\s+INTO\s+/i', 'INSERT OR IGNORE INTO ', $sql, 1);
-        }
-        if (preg_match('/^\s*INSERT\s+INTO\s+/i', $sql) && preg_match('/\s+ON\s+DUPLICATE\s+KEY\s+UPDATE\s+/is', $sql)) {
-            $sql = preg_replace('/\s+ON\s+DUPLICATE\s+KEY\s+UPDATE\s+.*$/is', '', $sql);
-            $sql = preg_replace('/^\s*INSERT\s+INTO\s+/i', 'INSERT OR REPLACE INTO ', (string) $sql, 1);
-        }
-
-        return (string) $sql;
+        return (bool) preg_match('/\bINTO\s+(OUTFILE|DUMPFILE)\b/i', $sql);
     }
 
     /**
@@ -487,6 +533,9 @@ class MySqlImportService
         $valuesPart = $this->stripTrailingOnDuplicate($valuesPart);
 
         $tuples = $this->splitSqlTuples($valuesPart);
+        if ($tuples === []) {
+            return null;
+        }
         $rows = [];
 
         foreach ($tuples as $tuple) {

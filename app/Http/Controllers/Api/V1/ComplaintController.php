@@ -4,11 +4,15 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Mail\ComplaintTicketRaisedMail;
 use App\Models\User;
+use App\Services\SuperUserAlertService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
@@ -299,6 +303,26 @@ class ComplaintController extends Controller
         ];
 
         DB::table('user_complaints')->insert($data);
+
+        app(SuperUserAlertService::class)->sendNewComplaintAlert($data, $user);
+
+        if (! empty($user->email) && filter_var((string) $user->email, FILTER_VALIDATE_EMAIL)) {
+            try {
+                Mail::mailer('support')->to((string) $user->email)->send(new ComplaintTicketRaisedMail(
+                    complaintCode: $code,
+                    subjectLine: (string) $data['subject'],
+                    category: strtoupper((string) $data['category']),
+                    priority: strtoupper((string) $data['priority']),
+                    reporterName: (string) ($user->name ?: 'Customer'),
+                    statusLabel: (string) $data['status'],
+                    businessName: ! empty($data['business_name']) ? (string) $data['business_name'] : null,
+                    outletName: ! empty($data['outlet_name']) ? (string) $data['outlet_name'] : null,
+                    submittedAtFormatted: $now->copy()->setTimezone('Asia/Kolkata')->format('d M Y, h:i A').' IST',
+                ));
+            } catch (\Throwable $e) {
+                Log::warning("SMTP delivery failure for support ticket confirmation [{$code}] to [{$user->email}]: ".$e->getMessage());
+            }
+        }
 
         $data['timeline'] = $initialTimeline;
         unset($systemLogs['_attachment_storage_path'], $systemLogs['_attachment_disk']);

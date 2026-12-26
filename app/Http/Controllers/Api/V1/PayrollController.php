@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Jobs\SendFcmNotificationJob;
 use App\Services\EmployeePermissionService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -733,6 +734,21 @@ class PayrollController extends Controller
                 ]
             );
 
+            $totalNetRupees = number_format($totalNet / 100, 2);
+            SendFcmNotificationJob::dispatch(
+                null,
+                null,
+                'Payroll Disbursed',
+                "Payroll for {$month}/{$year} ({$totalEmployees} employees, INR {$totalNetRupees}) disbursed.",
+                [
+                    'target_screen' => 'staff_salary',
+                    'type' => 'salary_disbursed',
+                    'period_id' => $periodId,
+                    'business_id' => (string) $businessId,
+                ],
+                (string) $businessId
+            );
+
             return ApiResponse::success($fields, "Payroll disbursed for {$month}/{$year}.", 201);
         });
     }
@@ -918,6 +934,22 @@ class PayrollController extends Controller
                     'fields' => $fields,
                 ]),
             ]);
+
+            $amtStr = number_format($amountPaise / 100, 2);
+            SendFcmNotificationJob::dispatch(
+                null,
+                null,
+                $type === 'ADVANCE' ? 'Staff Advance Recorded' : 'Staff Payout Recorded',
+                "INR {$amtStr} ({$paymentMode}) recorded for employee {$employeeId}.",
+                [
+                    'target_screen' => 'staff_salary',
+                    'type' => 'advance_recorded',
+                    'employee_id' => (string) $employeeId,
+                    'business_id' => (string) $businessId,
+                    'amount_paise' => (string) $amountPaise,
+                ],
+                (string) $businessId
+            );
 
             return ApiResponse::success($fields, 'Advance of ₹'.number_format($amountPaise / 100, 2).' recorded. Outstanding: ₹'.number_format($newBalance / 100, 2), 201);
         });
@@ -1133,6 +1165,24 @@ class PayrollController extends Controller
 
         if (isset($result['error'])) {
             return ApiResponse::error($result['error'], $result['status']);
+        }
+
+        if (! ($result['alreadyRecorded'] ?? false)) {
+            $amtStr = number_format($amountPaise / 100, 2);
+            SendFcmNotificationJob::dispatch(
+                null,
+                null,
+                'Staff Salary Paid',
+                "Salary payment of INR {$amtStr} ({$validated['paymentMode']}) recorded.",
+                [
+                    'target_screen' => 'staff_salary',
+                    'type' => 'salary_paid',
+                    'employee_id' => (string) $employeeId,
+                    'business_id' => (string) $businessId,
+                    'amount_paise' => (string) $amountPaise,
+                ],
+                (string) $businessId
+            );
         }
 
         return ApiResponse::success($result['fields'], $result['alreadyRecorded'] ? 'Salary payment already recorded.' : 'Salary payment recorded successfully.', $result['alreadyRecorded'] ? 200 : 201);

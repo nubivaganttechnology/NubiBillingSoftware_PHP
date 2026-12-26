@@ -12,6 +12,8 @@ class ProductFieldConfigVersion extends Model
         'scope_key',
         'entity_type',
         'category_id',
+        'subcategory_id',
+        'subcategory_scope_key',
         'config_version',
     ];
 

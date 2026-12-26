@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
 use App\Services\Subscription\Gateway\SubscriptionGatewayOrchestrator;
+use App\Services\Subscription\SubscriptionNotificationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -31,6 +32,20 @@ class PaymentWebhookController extends Controller
             rawBody: $rawBody,
             headers: $request->headers->all(),
         );
+
+        if (($result['processed'] ?? false)
+            && ! ($result['idempotent_replay'] ?? false)
+            && isset($result['subscription'])
+            && $result['subscription'] !== null) {
+            try {
+                app(SubscriptionNotificationService::class)->notifySubscriptionActivated(
+                    $result['subscription'],
+                    'Online payment confirmed'
+                );
+            } catch (\Throwable) {
+                // Non-critical notification failure must never reject webhook acknowledgment.
+            }
+        }
 
         return ApiResponse::success([
             'processed' => (bool) ($result['processed'] ?? false),

@@ -9,12 +9,15 @@ use App\Services\EmployeePermissionService;
 use App\Services\InventoryStockService;
 use App\Services\InvoiceCreationService;
 use App\Services\Subscription\SubscriptionLimitEnforcer;
+use App\Services\Subscription\SubscriptionUpgradeAdvisorService;
 use App\Services\UnitConversionService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 
 class InvoiceController extends Controller
 {
@@ -182,6 +185,10 @@ class InvoiceController extends Controller
                 'gstAmount' => $gstAmount,
                 'taxableAmount' => $taxableAmount,
                 'taxablePaise' => $taxableAmount,
+                'additionalChargePaise' => (int) ($fields['additionalChargePaise'] ?? 0),
+                'additionalChargeReason' => $fields['additionalChargeReason'] ?? null,
+                'additionalChargeGstRateBps' => (int) ($fields['additionalChargeGstRateBps'] ?? 0),
+                'additionalChargeTaxPaise' => (int) ($fields['additionalChargeTaxPaise'] ?? 0),
                 'grandTotal' => $totalAmount,
                 'grandTotalPaise' => $totalAmount,
                 'totalAmount' => $totalAmount,
@@ -296,6 +303,10 @@ class InvoiceController extends Controller
             'discountPaise' => $discount,
             'taxableAmount' => $taxable,
             'taxablePaise' => $taxable,
+            'additionalChargePaise' => (int) ($fields['additionalChargePaise'] ?? 0),
+            'additionalChargeReason' => $fields['additionalChargeReason'] ?? null,
+            'additionalChargeGstRateBps' => (int) ($fields['additionalChargeGstRateBps'] ?? 0),
+            'additionalChargeTaxPaise' => (int) ($fields['additionalChargeTaxPaise'] ?? 0),
             'gstAmount' => $gstAmount,
             'taxPaise' => $gstAmount,
             'cgstPaise' => (int) ($fields['cgstPaise'] ?? ($gstAmount > 0 ? (int) ($gstAmount / 2) : 0)),
@@ -359,6 +370,16 @@ class InvoiceController extends Controller
             'payment_mode' => 'nullable|string',
             'bill_discount_paise' => 'nullable|integer|min:0',
             'bill_discount_percent' => 'nullable|numeric|min:0|max:100',
+            'additional_charge_paise' => 'nullable|integer|min:0',
+            'additional_charge_reason' => [
+                'nullable',
+                'string',
+                'max:255',
+                Rule::requiredIf(fn () => (int) $request->input('additional_charge_paise', 0) > 0),
+            ],
+            'additional_charge_gst_rate_bps' => 'nullable|integer|min:0|max:10000',
+            'round_off_enabled' => 'nullable|boolean',
+            'allow_negative_stock' => 'nullable|boolean',
             'lines' => 'required|array|min:1',
             'lines.*.product_id' => 'nullable|string',
             'lines.*.variant_id' => 'nullable|string',
@@ -393,6 +414,13 @@ class InvoiceController extends Controller
         $user = $request->user();
         if (! $user) {
             return ApiResponse::error('Unauthenticated.', 401);
+        }
+
+        if ((int) ($validated['additional_charge_paise'] ?? 0) > 0
+            && trim((string) ($validated['additional_charge_reason'] ?? '')) === '') {
+            throw ValidationException::withMessages([
+                'additional_charge_reason' => ['A reason is required when additional charge is greater than 0.'],
+            ]);
         }
 
         $businessId = $validated['business_id'];
@@ -496,6 +524,15 @@ class InvoiceController extends Controller
                     (string) $validated['business_id']
                 );
             }
+        }
+
+        try {
+            app(SubscriptionUpgradeAdvisorService::class)->evaluateAndNotify(
+                (string) $validated['business_id'],
+                ['max_monthly_bills']
+            );
+        } catch (\Throwable) {
+            // Usage-based upgrade notifications must never fail invoice creation.
         }
 
         return ApiResponse::success($result, 'Sales invoice created successfully.', 201);

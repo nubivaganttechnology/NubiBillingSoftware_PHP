@@ -1,5 +1,35 @@
 <?php
 
+$nonEmptyEnv = static function (string $key, mixed $fallback = null): mixed {
+    $value = env($key);
+
+    return ($value !== null && $value !== '') ? $value : $fallback;
+};
+
+$roleSmtpMailer = static function (string $prefix, string $defaultFromAddress) use ($nonEmptyEnv): array {
+    $username = $nonEmptyEnv("{$prefix}_USERNAME", $nonEmptyEnv('MAIL_USERNAME'));
+    $fallbackFrom = is_string($username) && filter_var($username, FILTER_VALIDATE_EMAIL) !== false
+        ? $username
+        : $nonEmptyEnv('MAIL_FROM_ADDRESS', $defaultFromAddress);
+
+    return [
+        'transport' => $nonEmptyEnv("{$prefix}_MAILER", $nonEmptyEnv('MAIL_MAILER', 'smtp')),
+        'scheme' => $nonEmptyEnv("{$prefix}_SCHEME", env('MAIL_SCHEME')),
+        'url' => $nonEmptyEnv("{$prefix}_URL", env('MAIL_URL')),
+        'host' => $nonEmptyEnv("{$prefix}_HOST", $nonEmptyEnv('MAIL_HOST', '127.0.0.1')),
+        'port' => (int) $nonEmptyEnv("{$prefix}_PORT", $nonEmptyEnv('MAIL_PORT', 587)),
+        'encryption' => $nonEmptyEnv("{$prefix}_ENCRYPTION", $nonEmptyEnv('MAIL_ENCRYPTION', 'tls')),
+        'username' => $username,
+        'password' => $nonEmptyEnv("{$prefix}_PASSWORD", env('MAIL_PASSWORD')),
+        'timeout' => (int) $nonEmptyEnv("{$prefix}_TIMEOUT", $nonEmptyEnv('MAIL_TIMEOUT', 30)),
+        'local_domain' => $nonEmptyEnv('MAIL_EHLO_DOMAIN', parse_url((string) env('APP_URL', 'http://localhost'), PHP_URL_HOST)),
+        'from' => [
+            'address' => $nonEmptyEnv("{$prefix}_FROM_ADDRESS", $fallbackFrom),
+            'name' => $nonEmptyEnv("{$prefix}_FROM_NAME", $nonEmptyEnv('MAIL_FROM_NAME', env('APP_NAME', 'Laravel'))),
+        ],
+    ];
+};
+
 return [
 
     /*
@@ -49,6 +79,11 @@ return [
             'timeout' => (int) env('MAIL_TIMEOUT', 30),
             'local_domain' => env('MAIL_EHLO_DOMAIN', parse_url((string) env('APP_URL', 'http://localhost'), PHP_URL_HOST)),
         ],
+
+        // Dedicated role-based SMTP mailers (e.g., MilesWeb mPanel mailboxes)
+        'noreply' => $roleSmtpMailer('MAIL_NOREPLY', 'noreply@nubibilling.com'),
+        'info' => $roleSmtpMailer('MAIL_INFO', 'info@nubibilling.com'),
+        'support' => $roleSmtpMailer('MAIL_SUPPORT', 'support@nubibilling.com'),
 
         'ses' => [
             'transport' => 'ses',

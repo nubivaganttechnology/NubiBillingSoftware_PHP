@@ -42,7 +42,7 @@ class AuthRegistrationTest extends TestCase
         return $admin;
     }
 
-    public function test_register_without_aadhaar_or_pan_returns_422(): void
+    public function test_register_without_voter_or_pan_returns_422(): void
     {
         $response = $this->postJson('/api/v1/auth/register', [
             'name' => 'John Doe',
@@ -57,7 +57,7 @@ class AuthRegistrationTest extends TestCase
             ->assertJson([
                 'success' => false,
             ])
-            ->assertJsonValidationErrors(['aadhaar_file', 'pan_file']);
+            ->assertJsonValidationErrors(['voter_file', 'pan_file']);
     }
 
     public function test_register_ignores_status_payload_and_creates_inactive_user(): void
@@ -70,7 +70,7 @@ class AuthRegistrationTest extends TestCase
             'published_at' => now(),
         ]);
 
-        $aadhaar = UploadedFile::fake()->create('aadhaar.pdf', 500, 'application/pdf');
+        $voter = UploadedFile::fake()->create('voter.pdf', 500, 'application/pdf');
         $pan = UploadedFile::fake()->image('pan.jpg');
 
         $response = $this->postJson('/api/v1/auth/register', [
@@ -84,7 +84,7 @@ class AuthRegistrationTest extends TestCase
             'role' => 'ADMIN',    // Should be ignored
             'terms_accepted' => true,
             'terms_version' => '1.0',
-            'aadhaar_file' => $aadhaar,
+            'voter_file' => $voter,
             'pan_file' => $pan,
         ]);
 
@@ -104,10 +104,10 @@ class AuthRegistrationTest extends TestCase
         $this->assertSame('1.0', $user->accepted_terms_version);
         $this->assertNotNull($user->terms_accepted_at);
 
-        // Verify documents are saved as PENDING
+        // Verify documents are saved as PENDING (Voter mandatory, Aadhaar optional)
         $this->assertDatabaseHas('user_documents', [
             'user_id' => $user->id,
-            'type' => 'AADHAAR',
+            'type' => 'VOTER',
             'status' => 'PENDING',
         ]);
         $this->assertDatabaseHas('user_documents', [
@@ -132,7 +132,7 @@ class AuthRegistrationTest extends TestCase
         ]);
         $user->save();
 
-        $aadhaar = UploadedFile::fake()->image('aadhaar.jpg');
+        $voter = UploadedFile::fake()->image('voter.jpg');
         $pan = UploadedFile::fake()->image('pan.jpg');
 
         $response = $this->postJson('/api/v1/auth/register', [
@@ -142,7 +142,7 @@ class AuthRegistrationTest extends TestCase
             'address' => '789 Road',
             'password' => 'Secret123!',
             'password_confirmation' => 'Secret123!',
-            'aadhaar_file' => $aadhaar,
+            'voter_file' => $voter,
             'pan_file' => $pan,
         ]);
 

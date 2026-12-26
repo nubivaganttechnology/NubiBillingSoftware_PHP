@@ -30,7 +30,7 @@ class EnsureSubscriptionEntitlement
         'api/v1/products/{id}' => 'products',
         'api/v1/customers/{id}' => 'customers',
         'api/v1/suppliers/{id}' => 'suppliers',
-        'api/v1/purchases/{id}' => 'purchases',
+        'api/v1/purchases/{id}' => 'purchase_bills',
         'api/v1/invoices/{id}' => 'invoices',
         'api/v1/bills/{id}/returnable' => 'invoices',
         'api/v1/quotations/{id}' => 'quotations',

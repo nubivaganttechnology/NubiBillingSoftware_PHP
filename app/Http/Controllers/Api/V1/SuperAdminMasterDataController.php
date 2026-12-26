@@ -326,28 +326,46 @@ class SuperAdminMasterDataController extends Controller
         });
     }
 
+    public function checkBusinessTypeDependencies(string $id): JsonResponse
+    {
+        $check = $this->dependencyService->checkBusinessTypeDependencies($id);
+        if (! $check) {
+            return ApiResponse::error('Business type not found.', 404, null, 'BUSINESS_TYPE_NOT_FOUND');
+        }
+
+        return ApiResponse::success($check, 'Business type dependency check completed.');
+    }
+
     public function destroyBusinessType(string $id): JsonResponse
     {
-        return DB::transaction(function () use ($id) {
-            $type = BusinessType::findOrFail($id);
+        $outcome = DB::transaction(function () use ($id): array {
+            $type = BusinessType::query()
+                ->with(['outletTypes', 'categories', 'brands'])
+                ->lockForUpdate()
+                ->findOrFail($id);
 
-            // Safe Deletion check
-            $this->dependencyService->validateBusinessTypeDeletion($id);
+            // Safe Deletion check inside locked transaction
+            $check = $this->dependencyService->checkBusinessTypeDependencies($id);
+            if ($check !== null && ! ($check['can_delete'] ?? false)) {
+                return ['blocked' => true, 'check' => $check];
+            }
 
             $prev = $type->toArray();
             $type->is_deleted = true;
             $type->status = 'INACTIVE';
             $type->save();
 
-            // Detach associations
-            $type->outletTypes()->detach();
-            $type->categories()->detach();
-            $type->brands()->detach();
-
+            // Do not detach M:M pivot associations; dependency checks block deletion when any exist.
             $this->auditService->log('business_types', $id, 'DELETE', $prev, null);
 
-            return ApiResponse::success(null, 'Business type safely deleted.');
-        });
+            return ['blocked' => false];
+        }, 3);
+
+        if ($outcome['blocked']) {
+            return $this->dependencyBlockedResponse($outcome['check'], 'Cannot delete business type because protected dependencies exist.');
+        }
+
+        return ApiResponse::success(['deleted' => true, 'id' => $id, 'status' => 'DELETED'], 'Business type safely deleted.');
     }
 
     // =========================================================================
@@ -508,25 +526,46 @@ class SuperAdminMasterDataController extends Controller
         });
     }
 
+    public function checkOutletTypeDependencies(string $id): JsonResponse
+    {
+        $check = $this->dependencyService->checkOutletTypeDependencies($id);
+        if (! $check) {
+            return ApiResponse::error('Outlet type not found.', 404, null, 'OUTLET_TYPE_NOT_FOUND');
+        }
+
+        return ApiResponse::success($check, 'Outlet type dependency check completed.');
+    }
+
     public function destroyOutletType(string $id): JsonResponse
     {
-        return DB::transaction(function () use ($id) {
-            $outletType = BusinessSubType::findOrFail($id);
+        $outcome = DB::transaction(function () use ($id): array {
+            $outletType = BusinessSubType::query()
+                ->with('businessTypes')
+                ->lockForUpdate()
+                ->findOrFail($id);
 
-            // Safe Deletion check
-            $this->dependencyService->validateOutletTypeDeletion($id);
+            // Safe Deletion check inside locked transaction
+            $check = $this->dependencyService->checkOutletTypeDependencies($id);
+            if ($check !== null && ! ($check['can_delete'] ?? false)) {
+                return ['blocked' => true, 'check' => $check];
+            }
 
             $prev = $outletType->toArray();
             $outletType->is_deleted = true;
             $outletType->status = 'INACTIVE';
             $outletType->save();
 
-            $outletType->businessTypes()->detach();
-
+            // Do not detach M:M pivot associations; dependency checks block deletion when any exist.
             $this->auditService->log('outlet_types', $id, 'DELETE', $prev, null);
 
-            return ApiResponse::success(null, 'Outlet type safely deleted.');
-        });
+            return ['blocked' => false];
+        }, 3);
+
+        if ($outcome['blocked']) {
+            return $this->dependencyBlockedResponse($outcome['check'], 'Cannot delete outlet type because protected dependencies exist.');
+        }
+
+        return ApiResponse::success(['deleted' => true, 'id' => $id, 'status' => 'DELETED'], 'Outlet type safely deleted.');
     }
 
     // =========================================================================
@@ -700,26 +739,46 @@ class SuperAdminMasterDataController extends Controller
         });
     }
 
+    public function checkCategoryDependencies(string $id): JsonResponse
+    {
+        $check = $this->dependencyService->checkCategoryDependencies($id);
+        if (! $check) {
+            return ApiResponse::error('Category not found.', 404, null, 'CATEGORY_NOT_FOUND');
+        }
+
+        return ApiResponse::success($check, 'Category dependency check completed.');
+    }
+
     public function destroyCategory(string $id): JsonResponse
     {
-        return DB::transaction(function () use ($id) {
-            $category = ProductCategory::findOrFail($id);
+        $outcome = DB::transaction(function () use ($id): array {
+            $category = ProductCategory::query()
+                ->with(['businessTypes', 'brands'])
+                ->lockForUpdate()
+                ->findOrFail($id);
 
-            // Safe Deletion check
-            $this->dependencyService->validateCategoryDeletion($id);
+            // Safe Deletion check inside locked transaction
+            $check = $this->dependencyService->checkCategoryDependencies($id);
+            if ($check !== null && ! ($check['can_delete'] ?? false)) {
+                return ['blocked' => true, 'check' => $check];
+            }
 
             $prev = $category->toArray();
             $category->is_deleted = true;
             $category->status = 'INACTIVE';
             $category->save();
 
-            $category->businessTypes()->detach();
-            $category->brands()->detach();
-
+            // Do not detach M:M pivot associations; dependency checks block deletion when any exist.
             $this->auditService->log('categories', $id, 'DELETE', $prev, null);
 
-            return ApiResponse::success(null, 'Category safely deleted.');
-        });
+            return ['blocked' => false];
+        }, 3);
+
+        if ($outcome['blocked']) {
+            return $this->dependencyBlockedResponse($outcome['check'], 'Cannot delete category because protected dependencies exist.');
+        }
+
+        return ApiResponse::success(['deleted' => true, 'id' => $id, 'status' => 'DELETED'], 'Category safely deleted.');
     }
 
     // =========================================================================
@@ -875,13 +934,26 @@ class SuperAdminMasterDataController extends Controller
         });
     }
 
+    public function checkSubcategoryDependencies(string $id): JsonResponse
+    {
+        $check = $this->dependencyService->checkSubcategoryDependencies($id);
+        if (! $check) {
+            return ApiResponse::error('Subcategory not found.', 404, null, 'SUBCATEGORY_NOT_FOUND');
+        }
+
+        return ApiResponse::success($check, 'Subcategory dependency check completed.');
+    }
+
     public function destroySubcategory(string $id): JsonResponse
     {
-        return DB::transaction(function () use ($id) {
-            $subcategory = ProductSubcategory::findOrFail($id);
+        $outcome = DB::transaction(function () use ($id): array {
+            $subcategory = ProductSubcategory::query()->lockForUpdate()->findOrFail($id);
 
-            // Safe Deletion check
-            $this->dependencyService->validateSubcategoryDeletion($id);
+            // Safe Deletion check inside locked transaction
+            $check = $this->dependencyService->checkSubcategoryDependencies($id);
+            if ($check !== null && ! ($check['can_delete'] ?? false)) {
+                return ['blocked' => true, 'check' => $check];
+            }
 
             $prev = $subcategory->toArray();
             $subcategory->is_deleted = true;
@@ -890,8 +962,14 @@ class SuperAdminMasterDataController extends Controller
 
             $this->auditService->log('subcategories', $id, 'DELETE', $prev, null);
 
-            return ApiResponse::success(null, 'Subcategory safely deleted.');
-        });
+            return ['blocked' => false];
+        }, 3);
+
+        if ($outcome['blocked']) {
+            return $this->dependencyBlockedResponse($outcome['check'], 'Cannot delete subcategory because protected dependencies exist.');
+        }
+
+        return ApiResponse::success(['deleted' => true, 'id' => $id, 'status' => 'DELETED'], 'Subcategory safely deleted.');
     }
 
     // =========================================================================
@@ -1081,26 +1159,46 @@ class SuperAdminMasterDataController extends Controller
         });
     }
 
+    public function checkBrandDependencies(string $id): JsonResponse
+    {
+        $check = $this->dependencyService->checkBrandDependencies($id);
+        if (! $check) {
+            return ApiResponse::error('Brand not found.', 404, null, 'BRAND_NOT_FOUND');
+        }
+
+        return ApiResponse::success($check, 'Brand dependency check completed.');
+    }
+
     public function destroyBrand(string $id): JsonResponse
     {
-        return DB::transaction(function () use ($id) {
-            $brand = Brand::findOrFail($id);
+        $outcome = DB::transaction(function () use ($id): array {
+            $brand = Brand::query()
+                ->with(['businessTypes', 'categories'])
+                ->lockForUpdate()
+                ->findOrFail($id);
 
-            // Safe Deletion check
-            $this->dependencyService->validateBrandDeletion($id);
+            // Safe Deletion check inside locked transaction
+            $check = $this->dependencyService->checkBrandDependencies($id);
+            if ($check !== null && ! ($check['can_delete'] ?? false)) {
+                return ['blocked' => true, 'check' => $check];
+            }
 
             $prev = $brand->toArray();
             $brand->is_deleted = true;
             $brand->status = 'INACTIVE';
             $brand->save();
 
-            $brand->businessTypes()->detach();
-            $brand->categories()->detach();
-
+            // Do not detach M:M pivot associations; dependency checks block deletion when any exist.
             $this->auditService->log('brands', $id, 'DELETE', $prev, null);
 
-            return ApiResponse::success(null, 'Brand safely deleted.');
-        });
+            return ['blocked' => false];
+        }, 3);
+
+        if ($outcome['blocked']) {
+            return $this->dependencyBlockedResponse($outcome['check'], 'Cannot delete brand because protected dependencies exist.');
+        }
+
+        return ApiResponse::success(['deleted' => true, 'id' => $id, 'status' => 'DELETED'], 'Brand safely deleted.');
     }
 
     // =========================================================================
@@ -1424,13 +1522,26 @@ class SuperAdminMasterDataController extends Controller
         });
     }
 
+    public function checkCentralProductDependencies(string $id): JsonResponse
+    {
+        $check = $this->dependencyService->checkCentralProductDependencies($id);
+        if (! $check) {
+            return ApiResponse::error('Central product not found.', 404, null, 'CENTRAL_PRODUCT_NOT_FOUND');
+        }
+
+        return ApiResponse::success($check, 'Central product dependency check completed.');
+    }
+
     public function destroyCentralProduct(string $id): JsonResponse
     {
-        return DB::transaction(function () use ($id) {
-            $product = CentralProductMasterVerified::findOrFail($id);
+        $outcome = DB::transaction(function () use ($id): array {
+            $product = CentralProductMasterVerified::query()->lockForUpdate()->findOrFail($id);
 
-            // Safe Deletion check
-            $this->dependencyService->validateCentralProductDeletion($id);
+            // Safe Deletion check inside locked transaction
+            $check = $this->dependencyService->checkCentralProductDependencies($id);
+            if ($check !== null && ! ($check['can_delete'] ?? false)) {
+                return ['blocked' => true, 'check' => $check];
+            }
 
             $previous = $product->toArray();
 
@@ -1447,8 +1558,14 @@ class SuperAdminMasterDataController extends Controller
 
             $this->auditService->log('central_products', $id, 'DELETE', $previous, null);
 
-            return ApiResponse::success(null, 'Central product safely deleted.');
-        });
+            return ['blocked' => false];
+        }, 3);
+
+        if ($outcome['blocked']) {
+            return $this->dependencyBlockedResponse($outcome['check'], 'Cannot delete central product because protected dependencies exist.');
+        }
+
+        return ApiResponse::success(['deleted' => true, 'id' => $id, 'status' => 'DELETED'], 'Central product safely deleted.');
     }
 
     // =========================================================================
@@ -1562,22 +1679,18 @@ class SuperAdminMasterDataController extends Controller
         ]);
 
         $this->auditService->log(
-            superAdminId: $request->user()?->id ?? 'SYSTEM',
-            action: 'CREATE',
-            module: 'unit_conversions',
-            recordId: $id,
-            oldValues: null,
-            newValues: $conversion->toArray()
+            'unit_conversions',
+            $id,
+            'CREATE',
+            null,
+            $conversion->toArray()
         );
 
-        return ApiResponse::created($conversion->load(['fromUnit', 'toUnit']), 'Unit conversion created successfully.');
+        return ApiResponse::success($conversion->load(['fromUnit', 'toUnit']), 'Unit conversion created successfully.', 201);
     }
 
     public function updateUnitConversion(string $id, Request $request): JsonResponse
     {
-        $conversion = UnitConversion::findOrFail($id);
-        $old = $conversion->toArray();
-
         $validated = $request->validate([
             'from_unit_id' => 'sometimes|required|string|exists:units,id',
             'to_unit_id' => 'sometimes|required|string|exists:units,id',
@@ -1589,36 +1702,71 @@ class SuperAdminMasterDataController extends Controller
             'status' => 'nullable|in:ACTIVE,INACTIVE',
         ]);
 
-        $conversion->update($validated);
+        $updated = DB::transaction(function () use ($id, $validated) {
+            $conversion = UnitConversion::query()->lockForUpdate()->findOrFail($id);
+            $old = $conversion->toArray();
 
-        $this->auditService->log(
-            superAdminId: $request->user()?->id ?? 'SYSTEM',
-            action: 'UPDATE',
-            module: 'unit_conversions',
-            recordId: $id,
-            oldValues: $old,
-            newValues: $conversion->fresh()->toArray()
-        );
+            $conversion->update($validated);
+            $fresh = $conversion->fresh();
 
-        return ApiResponse::success($conversion->fresh()->load(['fromUnit', 'toUnit']), 'Unit conversion updated successfully.');
+            $action = 'UPDATE';
+            if (isset($validated['status']) && strtoupper((string) $validated['status']) !== strtoupper((string) ($old['status'] ?? ''))) {
+                $action = strtoupper((string) $validated['status']) === 'ACTIVE' ? 'ACTIVATE' : 'DEACTIVATE';
+            }
+
+            $this->auditService->log(
+                'unit_conversions',
+                $id,
+                $action,
+                $old,
+                $fresh?->toArray()
+            );
+
+            return $fresh->load(['fromUnit', 'toUnit']);
+        }, 3);
+
+        return ApiResponse::success($updated, 'Unit conversion updated successfully.');
+    }
+
+    public function checkUnitConversionDependencies(string $id): JsonResponse
+    {
+        $check = $this->dependencyService->checkUnitConversionDependencies($id);
+        if (! $check) {
+            return ApiResponse::error('Unit conversion not found.', 404, null, 'UNIT_CONVERSION_NOT_FOUND');
+        }
+
+        return ApiResponse::success($check, 'Unit conversion dependency check completed.');
     }
 
     public function destroyUnitConversion(string $id): JsonResponse
     {
-        $conversion = UnitConversion::findOrFail($id);
-        $old = $conversion->toArray();
-        $conversion->delete();
+        $outcome = DB::transaction(function () use ($id): array {
+            $conversion = UnitConversion::query()->lockForUpdate()->findOrFail($id);
 
-        $this->auditService->log(
-            superAdminId: request()->user()?->id ?? 'SYSTEM',
-            action: 'DELETE',
-            module: 'unit_conversions',
-            recordId: $id,
-            oldValues: $old,
-            newValues: null
-        );
+            $check = $this->dependencyService->checkUnitConversionDependencies($id);
+            if ($check !== null && ! ($check['can_delete'] ?? false)) {
+                return ['blocked' => true, 'check' => $check];
+            }
 
-        return ApiResponse::success(null, 'Unit conversion deleted successfully.');
+            $old = $conversion->toArray();
+            $conversion->delete();
+
+            $this->auditService->log(
+                'unit_conversions',
+                $id,
+                'DELETE',
+                $old,
+                null
+            );
+
+            return ['blocked' => false];
+        }, 3);
+
+        if ($outcome['blocked']) {
+            return $this->dependencyBlockedResponse($outcome['check'], 'Cannot delete unit conversion rule because protected dependencies exist.');
+        }
+
+        return ApiResponse::success(['deleted' => true, 'id' => $id, 'status' => 'DELETED'], 'Unit conversion deleted successfully.');
     }
 
     public function convertUnit(Request $request): JsonResponse
@@ -1704,15 +1852,14 @@ class SuperAdminMasterDataController extends Controller
         ]);
 
         $this->auditService->log(
-            superAdminId: $request->user()?->id ?? 'SYSTEM',
-            action: 'CREATE',
-            module: 'specification_templates',
-            recordId: $id,
-            oldValues: null,
-            newValues: $template->toArray()
+            'specification_templates',
+            $id,
+            'CREATE',
+            null,
+            $template->toArray()
         );
 
-        return ApiResponse::created($template->load(['category', 'businessType']), 'Specification template created successfully.');
+        return ApiResponse::success($template->load(['category', 'businessType']), 'Specification template created successfully.', 201);
     }
 
     public function updateSpecificationTemplate(string $id, Request $request): JsonResponse
@@ -1740,35 +1887,78 @@ class SuperAdminMasterDataController extends Controller
         }
 
         $template->update($validated);
+        $updated = $template->fresh();
+
+        $action = 'UPDATE';
+        if (isset($validated['status']) && strtoupper((string) $validated['status']) !== strtoupper((string) ($old['status'] ?? ''))) {
+            $action = strtoupper((string) $validated['status']) === 'ACTIVE' ? 'ACTIVATE' : 'DEACTIVATE';
+        }
 
         $this->auditService->log(
-            superAdminId: $request->user()?->id ?? 'SYSTEM',
-            action: 'UPDATE',
-            module: 'specification_templates',
-            recordId: $id,
-            oldValues: $old,
-            newValues: $template->fresh()->toArray()
+            'specification_templates',
+            $id,
+            $action,
+            $old,
+            $updated?->toArray()
         );
 
-        return ApiResponse::success($template->fresh()->load(['category', 'businessType']), 'Specification template updated successfully.');
+        return ApiResponse::success($updated->load(['category', 'businessType']), 'Specification template updated successfully.');
+    }
+
+    public function checkSpecificationTemplateDependencies(string $id): JsonResponse
+    {
+        $check = $this->dependencyService->checkSpecificationTemplateDependencies($id);
+        if (! $check) {
+            return ApiResponse::error('Specification template not found.', 404, null, 'SPECIFICATION_TEMPLATE_NOT_FOUND');
+        }
+
+        return ApiResponse::success($check, 'Specification template dependency check completed.');
     }
 
     public function destroySpecificationTemplate(string $id): JsonResponse
     {
-        $template = CategorySpecificationTemplate::findOrFail($id);
-        $old = $template->toArray();
-        $template->delete();
+        $outcome = DB::transaction(function () use ($id): array {
+            $template = CategorySpecificationTemplate::query()->lockForUpdate()->findOrFail($id);
+            $check = $this->dependencyService->checkSpecificationTemplateDependencies($id);
+            if ($check !== null && ! ($check['can_delete'] ?? false)) {
+                return ['blocked' => true, 'check' => $check];
+            }
 
-        $this->auditService->log(
-            superAdminId: request()->user()?->id ?? 'SYSTEM',
-            action: 'DELETE',
-            module: 'specification_templates',
-            recordId: $id,
-            oldValues: $old,
-            newValues: null
+            $old = $template->toArray();
+            $template->delete();
+
+            $this->auditService->log(
+                'specification_templates',
+                $id,
+                'DELETE',
+                $old,
+                null
+            );
+
+            return ['blocked' => false];
+        }, 3);
+
+        if ($outcome['blocked']) {
+            return $this->dependencyBlockedResponse($outcome['check'], 'Cannot delete specification template because protected dependencies exist.');
+        }
+
+        return ApiResponse::success(['deleted' => true, 'id' => $id, 'status' => 'DELETED'], 'Specification template safely deleted.');
+    }
+
+    /**
+     * @param  array<string, mixed>  $check
+     */
+    private function dependencyBlockedResponse(array $check, string $fallbackMessage): JsonResponse
+    {
+        $reasons = $check['block_reasons'] ?? [$fallbackMessage];
+
+        return ApiResponse::error(
+            $reasons[0] ?? $fallbackMessage,
+            422,
+            ['deletion' => $reasons],
+            'DEPENDENCY_BLOCKED',
+            $check
         );
-
-        return ApiResponse::success(null, 'Specification template deleted successfully.');
     }
 
     // =========================================================================
@@ -1870,26 +2060,21 @@ class SuperAdminMasterDataController extends Controller
             $product->save();
 
             $this->auditService->log(
-                superAdminId: $request->user()?->id ?? 'SYSTEM',
-                action: 'CREATE',
-                module: 'central_product_variants',
-                recordId: $variantId,
-                oldValues: null,
-                newValues: $created->toArray()
+                'central_product_variants',
+                $variantId,
+                'CREATE',
+                null,
+                $created->toArray()
             );
 
             return $created;
         });
 
-        return ApiResponse::created($variant->load(['baseUnit', 'purchaseUnit', 'salesUnit']), 'Variant created successfully.');
+        return ApiResponse::success($variant->load(['baseUnit', 'purchaseUnit', 'salesUnit']), 'Variant created successfully.', 201);
     }
 
     public function updateProductVariant(string $productId, string $variantId, Request $request): JsonResponse
     {
-        $product = CentralProductMasterVerified::findOrFail($productId);
-        $variant = CentralProductVariant::where('central_product_id', $productId)->where('id', $variantId)->firstOrFail();
-        $old = $variant->toArray();
-
         $validated = $request->validate([
             'variant_name' => 'sometimes|required|string|max:255',
             'sku' => 'nullable|string|max:128',
@@ -1911,7 +2096,15 @@ class SuperAdminMasterDataController extends Controller
             'status' => 'nullable|in:ACTIVE,INACTIVE,ARCHIVED',
         ]);
 
-        $updated = DB::transaction(function () use ($productId, $variant, $validated, $product, $old, $request) {
+        $updated = DB::transaction(function () use ($productId, $variantId, $validated) {
+            $product = CentralProductMasterVerified::query()->lockForUpdate()->findOrFail($productId);
+            $variant = CentralProductVariant::query()
+                ->where('central_product_id', $productId)
+                ->where('id', $variantId)
+                ->lockForUpdate()
+                ->firstOrFail();
+            $old = $variant->toArray();
+
             if (! empty($validated['is_default'])) {
                 CentralProductVariant::where('central_product_id', $productId)
                     ->where('id', '!=', $variant->id)
@@ -1919,8 +2112,9 @@ class SuperAdminMasterDataController extends Controller
             }
 
             $variant->update($validated);
+            $fresh = $variant->fresh();
 
-            // Dual-write sync to parent payload
+            // Dual-write sync to parent payload (ACTIVE variants only; disabled variants stay in DB)
             $allVariants = CentralProductVariant::where('central_product_id', $productId)
                 ->where('status', 'ACTIVE')
                 ->orderBy('display_order')
@@ -1940,31 +2134,55 @@ class SuperAdminMasterDataController extends Controller
             $product->payload = $payload;
             $product->save();
 
+            $action = 'UPDATE';
+            if (isset($validated['status']) && strtoupper((string) $validated['status']) !== strtoupper((string) ($old['status'] ?? ''))) {
+                $action = strtoupper((string) $validated['status']) === 'ACTIVE' ? 'ACTIVATE' : 'DEACTIVATE';
+            }
+
             $this->auditService->log(
-                superAdminId: $request->user()?->id ?? 'SYSTEM',
-                action: 'UPDATE',
-                module: 'central_product_variants',
-                recordId: $variant->id,
-                oldValues: $old,
-                newValues: $variant->fresh()->toArray()
+                'central_product_variants',
+                $variant->id,
+                $action,
+                $old,
+                $fresh?->toArray()
             );
 
-            return $variant->fresh();
-        });
+            return $fresh;
+        }, 3);
 
         return ApiResponse::success($updated->load(['baseUnit', 'purchaseUnit', 'salesUnit']), 'Variant updated successfully.');
     }
 
+    public function checkProductVariantDependencies(string $productId, string $variantId): JsonResponse
+    {
+        CentralProductMasterVerified::findOrFail($productId);
+        $check = $this->dependencyService->checkCentralProductVariantDependencies($productId, $variantId);
+        if (! $check) {
+            return ApiResponse::error('Central product variant not found.', 404, null, 'CENTRAL_VARIANT_NOT_FOUND');
+        }
+
+        return ApiResponse::success($check, 'Central product variant dependency check completed.');
+    }
+
     public function destroyProductVariant(string $productId, string $variantId): JsonResponse
     {
-        $product = CentralProductMasterVerified::findOrFail($productId);
-        $variant = CentralProductVariant::where('central_product_id', $productId)->where('id', $variantId)->firstOrFail();
-        $old = $variant->toArray();
+        $outcome = DB::transaction(function () use ($productId, $variantId): array {
+            $product = CentralProductMasterVerified::query()->lockForUpdate()->findOrFail($productId);
+            $variant = CentralProductVariant::query()
+                ->where('central_product_id', $productId)
+                ->where('id', $variantId)
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        DB::transaction(function () use ($product, $variant, $old) {
+            $check = $this->dependencyService->checkCentralProductVariantDependencies($productId, $variantId);
+            if ($check !== null && ! ($check['can_delete'] ?? false)) {
+                return ['blocked' => true, 'check' => $check];
+            }
+
+            $old = $variant->toArray();
             $variant->delete();
 
-            // Update parent payload
+            // Rebuild parent payload from remaining active variants without mutating unrelated fields
             $allVariants = CentralProductVariant::where('central_product_id', $product->id)
                 ->where('status', 'ACTIVE')
                 ->orderBy('display_order')
@@ -1985,15 +2203,20 @@ class SuperAdminMasterDataController extends Controller
             $product->save();
 
             $this->auditService->log(
-                superAdminId: request()->user()?->id ?? 'SYSTEM',
-                action: 'DELETE',
-                module: 'central_product_variants',
-                recordId: $variant->id,
-                oldValues: $old,
-                newValues: null
+                'central_product_variants',
+                $variantId,
+                'DELETE',
+                $old,
+                null
             );
-        });
 
-        return ApiResponse::success(null, 'Variant deleted successfully.');
+            return ['blocked' => false];
+        }, 3);
+
+        if ($outcome['blocked']) {
+            return $this->dependencyBlockedResponse($outcome['check'], 'Cannot delete central product variant because protected dependencies exist.');
+        }
+
+        return ApiResponse::success(['deleted' => true, 'id' => $variantId, 'status' => 'DELETED'], 'Variant safely deleted.');
     }
 }

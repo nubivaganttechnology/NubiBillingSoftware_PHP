@@ -197,7 +197,7 @@ class DatabaseSeederCredentialRemovalTest extends TestCase
             'password_confirmation' => 'ValidRegPass#554!',
             'terms_accepted' => true,
             'terms_version' => (string) $activeTermsVersion,
-            'aadhaar_file' => UploadedFile::fake()->create('aadhaar.pdf', 120, 'application/pdf'),
+            'voter_file' => UploadedFile::fake()->create('voter.pdf', 120, 'application/pdf'),
             'pan_file' => UploadedFile::fake()->image('pan.jpg'),
         ]);
 

@@ -298,4 +298,41 @@ class Stage4SuperUserSecurityTest extends TestCase
             ->postJson('/api/v1/superuser/sessions/sess-live-1/terminate')
             ->assertForbidden();
     }
+
+    public function test_ordinary_admin_cannot_access_data_transfer_and_secret_redaction_is_forced(): void
+    {
+        ['admin' => $superUser] = $this->seedActors();
+        $ordinaryAdmin = new User([
+            'name' => 'Ordinary Admin',
+            'email' => 'ordadmin@nubibill.local',
+            'phone' => '9999000033',
+            'password' => Hash::make('Secret@123'),
+            'email_verified_at' => now(),
+        ]);
+        $ordinaryAdmin->id = 'ord-admin-1';
+        $ordinaryAdmin->status = 'ACTIVE';
+        $ordinaryAdmin->role = 'ADMIN';
+        $ordinaryAdmin->save();
+
+        $ordToken = $ordinaryAdmin->createToken('ord-admin')->plainTextToken;
+        $suToken = $superUser->createToken('su-portal')->plainTextToken;
+
+        $this->withToken($ordToken)
+            ->getJson('/api/v1/superuser/data-transfer/manifest?scope=whole_db')
+            ->assertForbidden();
+        $this->withToken($ordToken)
+            ->postJson('/api/v1/superuser/data-transfer/import-prepare', [
+                'scope' => 'whole_db',
+                'mode' => 'clean_replace',
+                'confirm_phrase' => 'RESTORE WHOLE DB',
+            ])
+            ->assertForbidden();
+
+        // Calling export-chunk with redact_secrets=0 still returns [REDACTED] for SuperUser
+        auth()->forgetGuards();
+        $docChunk = $this->withToken($suToken)
+            ->getJson('/api/v1/superuser/data-transfer/export-chunk?scope=whole_db&table=user_documents&format=json&redact_secrets=0')
+            ->assertOk();
+        $this->assertSame('[REDACTED]', $docChunk->json('data.rows.0.number_encrypted'));
+    }
 }

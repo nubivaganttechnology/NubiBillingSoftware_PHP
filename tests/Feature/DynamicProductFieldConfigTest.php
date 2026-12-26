@@ -135,6 +135,18 @@ class DynamicProductFieldConfigTest extends TestCase
             $table->timestamps();
         });
 
+        Schema::create('product_subcategories', function (Blueprint $table): void {
+            $table->string('id', 100)->primary();
+            $table->string('category_id', 100)->index();
+            $table->string('name', 120);
+            $table->string('slug', 120)->nullable();
+            $table->integer('display_order')->default(0);
+            $table->string('status', 32)->default('ACTIVE');
+            $table->tinyInteger('is_deleted')->default(0);
+            $table->json('payload')->nullable();
+            $table->timestamps();
+        });
+
         Schema::create('audit_logs', function (Blueprint $table): void {
             $table->string('id', 100)->primary();
             $table->string('document_path', 500)->nullable();
@@ -151,6 +163,53 @@ class DynamicProductFieldConfigTest extends TestCase
         });
 
         (require database_path('migrations/2026_12_14_000011_create_product_field_definitions_tables.php'))->up();
+        (require database_path('migrations/2026_12_20_000012_add_subcategory_to_product_field_definitions_tables.php'))->up();
+
+        DB::table('product_categories')->insertOrIgnore([
+            'id' => 'CAT_PAINTS',
+            'name' => 'Paints',
+            'slug' => 'paints',
+            'display_order' => 2,
+            'status' => 'ACTIVE',
+            'is_deleted' => 0,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        DB::table('product_subcategories')->insert([
+            [
+                'id' => 'SUB_ELEC_MOBILE',
+                'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+                'name' => 'Mobile',
+                'slug' => 'mobile',
+                'display_order' => 1,
+                'status' => 'ACTIVE',
+                'is_deleted' => 0,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+            [
+                'id' => 'SUB_ELEC_TV',
+                'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+                'name' => 'Television',
+                'slug' => 'television',
+                'display_order' => 2,
+                'status' => 'ACTIVE',
+                'is_deleted' => 0,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+            [
+                'id' => 'SUB_PAINTS_WALL',
+                'category_id' => 'CAT_PAINTS',
+                'name' => 'Wall Paint',
+                'slug' => 'wall-paint',
+                'display_order' => 1,
+                'status' => 'ACTIVE',
+                'is_deleted' => 0,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+        ]);
 
         $this->superAdmin = $this->createUser('SU-CFG-1', 'SUPER_ADMIN', 'su-cfg@example.test');
         $this->ordinaryAdmin = $this->createUser('ADM-CFG-1', 'ADMIN', 'adm-cfg@example.test');
@@ -394,6 +453,7 @@ class DynamicProductFieldConfigTest extends TestCase
             'business_id' => $this->bizA->id,
             'name' => 'Inverter AC 1.5T',
             'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_TV',
             'custom_fields' => [
                 'model_code' => 'AC-INV-150',
                 'warranty_months' => 24,
@@ -444,6 +504,7 @@ class DynamicProductFieldConfigTest extends TestCase
             'business_id' => $this->bizA->id,
             'name' => 'Smart Plug',
             'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_TV',
             'custom_fields' => [
                 'model_code' => 'PLUG-01',
                 'warranty_months' => 12,
@@ -525,6 +586,7 @@ class DynamicProductFieldConfigTest extends TestCase
                             'tenantId' => $this->ownerA->id,
                             'productName' => 'Sync Smart Fridge',
                             'categoryId' => 'SYS_CATEGORY_ELECTRONICS',
+                            'subcategoryId' => 'SUB_ELEC_TV',
                             'status' => 'ACTIVE',
                             'customFields' => [
                                 'warranty_months' => 24,
@@ -582,6 +644,7 @@ class DynamicProductFieldConfigTest extends TestCase
                             'tenantId' => $this->ownerA->id,
                             'productName' => 'Broken Sync Unit',
                             'categoryId' => 'SYS_CATEGORY_ELECTRONICS',
+                            'subcategoryId' => 'SUB_ELEC_TV',
                             'status' => 'ACTIVE',
                             'customFields' => [
                                 'warranty_months' => 120,
@@ -615,6 +678,7 @@ class DynamicProductFieldConfigTest extends TestCase
                             'tenantId' => $this->ownerB->id,
                             'productName' => 'Biz B Product',
                             'categoryId' => 'SYS_CATEGORY_ELECTRONICS',
+                            'subcategoryId' => 'SUB_ELEC_TV',
                             'status' => 'ACTIVE',
                             'customFields' => [
                                 'warranty_months' => 12,
@@ -828,8 +892,502 @@ class DynamicProductFieldConfigTest extends TestCase
             'business_id' => $this->bizA->id,
             'name' => 'Valid Electronics TV',
             'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_TV',
             'custom_fields' => ['warranty_months' => 24],
         ])->assertStatus(201);
+    }
+
+    public function test_phase2b1_subcategory_validation_ownership_and_sentinel_uniqueness(): void
+    {
+        Sanctum::actingAs($this->superAdmin);
+
+        // 1. Subcategory belonging to another category must be rejected (422)
+        $this->postJson('/api/v1/superuser/field-definitions', [
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_PAINTS_WALL',
+            'field_key' => 'processor',
+            'field_label' => 'Processor',
+            'field_type' => 'TEXT',
+        ])->assertStatus(422)->assertJsonValidationErrors(['subcategory_id']);
+
+        // 2. Unknown subcategory must be rejected (422)
+        $this->postJson('/api/v1/superuser/field-definitions', [
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_NON_EXISTENT',
+            'field_key' => 'processor',
+            'field_label' => 'Processor',
+            'field_type' => 'TEXT',
+        ])->assertStatus(422)->assertJsonValidationErrors(['subcategory_id']);
+
+        // 3. Sentinel uniqueness prevents duplicate category-wide (nullable subcategory_id) fields
+        $catDef = $this->postJson('/api/v1/superuser/field-definitions', [
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'field_key' => 'warranty_months',
+            'field_label' => 'Warranty Months',
+            'field_type' => 'NUMBER',
+        ])->assertStatus(201)->json('data.definition');
+        $this->assertNull($catDef['subcategory_id']);
+
+        $this->postJson('/api/v1/superuser/field-definitions', [
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'field_key' => 'warranty_months',
+            'field_label' => 'Duplicate Category Wide',
+            'field_type' => 'NUMBER',
+        ])->assertStatus(422)->assertJsonValidationErrors(['field_key']);
+
+        // 4. Same field_key IS allowed when scoped to a valid subcategory of the same category
+        $subDef = $this->postJson('/api/v1/superuser/field-definitions', [
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_MOBILE',
+            'field_key' => 'warranty_months',
+            'field_label' => 'Mobile Warranty Override',
+            'field_type' => 'NUMBER',
+        ])->assertStatus(201)->json('data.definition');
+        $this->assertSame('SUB_ELEC_MOBILE', $subDef['subcategory_id']);
+
+        // 5. subcategory_id is immutable on update
+        $this->putJson("/api/v1/superuser/field-definitions/{$subDef['id']}", [
+            'subcategory_id' => 'SUB_ELEC_TV',
+        ])->assertStatus(422)->assertJsonValidationErrors(['subcategory_id']);
+
+        // 6. Business read rejects cross-category subcategory_id
+        Sanctum::actingAs($this->ownerA);
+        $this->getJson('/api/v1/product-field-definitions?business_id='.$this->bizA->id.'&category_id=SYS_CATEGORY_ELECTRONICS&subcategory_id=SUB_PAINTS_WALL')
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['subcategory_id']);
+    }
+
+    public function test_phase2b1_four_tier_configuration_precedence_and_versioning(): void
+    {
+        Sanctum::actingAs($this->superAdmin);
+
+        // Tier 1: GLOBAL category
+        $this->postJson('/api/v1/superuser/field-definitions', [
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'field_key' => 'warranty_months',
+            'field_label' => 'Global Cat Warranty',
+            'field_type' => 'NUMBER',
+            'is_required' => false,
+            'display_order' => 10,
+        ])->assertStatus(201);
+
+        // Inherited only at GLOBAL category level
+        $this->postJson('/api/v1/superuser/field-definitions', [
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'field_key' => 'bis_certified',
+            'field_label' => 'BIS Certified',
+            'field_type' => 'BOOLEAN',
+            'display_order' => 40,
+        ])->assertStatus(201);
+
+        // Tier 2: BUSINESS category (for bizA)
+        $this->postJson('/api/v1/superuser/field-definitions', [
+            'business_id' => $this->bizA->id,
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'field_key' => 'warranty_months',
+            'field_label' => 'BizA Cat Warranty',
+            'field_type' => 'NUMBER',
+            'is_required' => true,
+            'display_order' => 10,
+        ])->assertStatus(201);
+
+        // Tier 3: GLOBAL subcategory (Mobile)
+        $this->postJson('/api/v1/superuser/field-definitions', [
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_MOBILE',
+            'field_key' => 'warranty_months',
+            'field_label' => 'Global Mobile Warranty',
+            'field_type' => 'NUMBER',
+            'is_required' => false,
+            'display_order' => 10,
+        ])->assertStatus(201);
+
+        $this->postJson('/api/v1/superuser/field-definitions', [
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_MOBILE',
+            'field_key' => 'processor',
+            'field_label' => 'Processor',
+            'field_type' => 'TEXT',
+            'is_required' => true,
+            'display_order' => 20,
+        ])->assertStatus(201);
+
+        // Tier 4: BUSINESS subcategory (bizA + Mobile)
+        $this->postJson('/api/v1/superuser/field-definitions', [
+            'business_id' => $this->bizA->id,
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_MOBILE',
+            'field_key' => 'warranty_months',
+            'field_label' => 'BizA Mobile Warranty',
+            'field_type' => 'NUMBER',
+            'is_required' => true,
+            'validation_rules' => ['min' => 6, 'max' => 36],
+            'display_order' => 10,
+        ])->assertStatus(201);
+
+        Sanctum::actingAs($this->ownerA);
+
+        // Category-only query (no subcategory) resolves Tier 2 over Tier 1
+        $catOnly = $this->getJson('/api/v1/product-field-definitions?business_id='.$this->bizA->id.'&category_id=SYS_CATEGORY_ELECTRONICS')
+            ->assertStatus(200)
+            ->json('data');
+        $byKeyCat = collect($catOnly['fields'])->keyBy('field_key');
+        $this->assertSame('BizA Cat Warranty', $byKeyCat['warranty_months']['field_label']);
+        $this->assertFalse($byKeyCat->has('processor'));
+        $this->assertTrue($byKeyCat->has('bis_certified'));
+
+        // Mobile query for bizA resolves Tier 4 over Tiers 1,2,3 and inherits Tier 1 + Tier 3 extras
+        $bizAMobile = $this->getJson('/api/v1/product-field-definitions?business_id='.$this->bizA->id.'&category_id=SYS_CATEGORY_ELECTRONICS&subcategory_id=SUB_ELEC_MOBILE')
+            ->assertStatus(200)
+            ->json('data');
+        $byKeyMobileA = collect($bizAMobile['fields'])->keyBy('field_key');
+        $this->assertSame('BizA Mobile Warranty', $byKeyMobileA['warranty_months']['field_label']);
+        $this->assertSame('Processor', $byKeyMobileA['processor']['field_label']);
+        $this->assertSame('BIS Certified', $byKeyMobileA['bis_certified']['field_label']);
+
+        // Mobile query for bizB resolves Tier 3 (Global Mobile) over Tier 1 (Global Category) and never leaks bizA
+        Sanctum::actingAs($this->ownerB);
+        $bizBMobile = $this->getJson('/api/v1/product-field-definitions?business_id='.$this->bizB->id.'&category_id=SYS_CATEGORY_ELECTRONICS&subcategory_id=SUB_ELEC_MOBILE')
+            ->assertStatus(200)
+            ->json('data');
+        $byKeyMobileB = collect($bizBMobile['fields'])->keyBy('field_key');
+        $this->assertSame('Global Mobile Warranty', $byKeyMobileB['warranty_months']['field_label']);
+        $this->assertGreaterThan(0, $bizAMobile['config_version']);
+    }
+
+    public function test_phase2b1_product_versus_variant_entity_separation_and_core_fields_preserved(): void
+    {
+        Sanctum::actingAs($this->superAdmin);
+
+        $prodDef = $this->postJson('/api/v1/superuser/field-definitions', [
+            'entity_type' => 'PRODUCT',
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_MOBILE',
+            'field_key' => 'processor',
+            'field_label' => 'Processor',
+            'field_type' => 'TEXT',
+            'is_required' => true,
+        ])->assertStatus(201)->json('data.definition');
+        $this->assertSame('PRODUCT', $prodDef['entity_type']);
+
+        $ramDef = $this->postJson('/api/v1/superuser/field-definitions', [
+            'entity_type' => 'VARIANT',
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_MOBILE',
+            'field_key' => 'ram',
+            'field_label' => 'RAM',
+            'field_type' => 'DROPDOWN',
+            'options' => ['8GB', '12GB'],
+            'is_required' => true,
+            'display_order' => 10,
+        ])->assertStatus(201)->json('data.definition');
+        $this->assertSame('VARIANT', $ramDef['entity_type']);
+
+        $storageDef = $this->postJson('/api/v1/superuser/field-definitions', [
+            'entity_type' => 'VARIANT',
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_MOBILE',
+            'field_key' => 'storage',
+            'field_label' => 'Storage',
+            'field_type' => 'DROPDOWN',
+            'options' => ['128GB', '256GB'],
+            'is_required' => true,
+            'display_order' => 20,
+        ])->assertStatus(201)->json('data.definition');
+
+        // Reorder VARIANT definitions without mixing PRODUCT
+        $this->postJson('/api/v1/superuser/field-definitions/reorder', [
+            'entity_type' => 'VARIANT',
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_MOBILE',
+            'ordered_ids' => [$storageDef['id'], $ramDef['id']],
+        ])->assertStatus(200);
+
+        Sanctum::actingAs($this->ownerA);
+        $productCfg = $this->getJson('/api/v1/product-field-definitions?business_id='.$this->bizA->id.'&entity_type=PRODUCT&category_id=SYS_CATEGORY_ELECTRONICS&subcategory_id=SUB_ELEC_MOBILE')
+            ->assertStatus(200)
+            ->json('data');
+        $variantCfg = $this->getJson('/api/v1/product-field-definitions?business_id='.$this->bizA->id.'&entity_type=VARIANT&category_id=SYS_CATEGORY_ELECTRONICS&subcategory_id=SUB_ELEC_MOBILE')
+            ->assertStatus(200)
+            ->json('data');
+
+        $this->assertSame(['processor'], array_column($productCfg['fields'], 'field_key'));
+        $this->assertSame(['storage', 'ram'], array_column($variantCfg['fields'], 'field_key'));
+    }
+
+    public function test_phase2b1_variant_custom_field_validation_persistence_and_updates(): void
+    {
+        Sanctum::actingAs($this->superAdmin);
+
+        $this->postJson('/api/v1/superuser/field-definitions', [
+            'entity_type' => 'PRODUCT',
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_MOBILE',
+            'field_key' => 'processor',
+            'field_label' => 'Processor',
+            'field_type' => 'TEXT',
+            'is_required' => true,
+        ])->assertStatus(201);
+
+        $ramDef = $this->postJson('/api/v1/superuser/field-definitions', [
+            'entity_type' => 'VARIANT',
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_MOBILE',
+            'field_key' => 'ram',
+            'field_label' => 'RAM',
+            'field_type' => 'DROPDOWN',
+            'options' => ['8GB', '12GB'],
+            'is_required' => true,
+        ])->assertStatus(201)->json('data.definition');
+
+        Sanctum::actingAs($this->ownerA);
+
+        // Missing required variant field -> 422
+        $this->postJson('/api/v1/products', [
+            'business_id' => $this->bizA->id,
+            'name' => 'Phone Pro',
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_MOBILE',
+            'custom_fields' => ['processor' => 'Snapdragon 8'],
+            'variants' => [
+                [
+                    'name' => 'Base',
+                    'sellingPrice' => 5000000,
+                    'purchaseRate' => 4200000,
+                    'mrp' => 5499900,
+                    'barcode' => 'BC-MISS-1',
+                    'custom_fields' => [],
+                ],
+            ],
+        ])->assertStatus(422);
+
+        // Unknown variant field -> 422
+        $this->postJson('/api/v1/products', [
+            'business_id' => $this->bizA->id,
+            'name' => 'Phone Pro',
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_MOBILE',
+            'custom_fields' => ['processor' => 'Snapdragon 8'],
+            'variants' => [
+                [
+                    'name' => '8GB / 128GB',
+                    'sellingPrice' => 5000000,
+                    'custom_fields' => ['ram' => '8GB', 'rogue_var_key' => 'hack'],
+                ],
+            ],
+        ])->assertStatus(422);
+
+        // Valid create with two variants + independent core SKU/barcode/price
+        $createRes = $this->postJson('/api/v1/products', [
+            'business_id' => $this->bizA->id,
+            'name' => 'Phone Pro',
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_MOBILE',
+            'custom_fields' => ['processor' => 'Snapdragon 8'],
+            'variants' => [
+                [
+                    'name' => '8GB Black',
+                    'sku' => 'PHN-8G-BLK',
+                    'barcode' => '8900001001',
+                    'sellingPrice' => 5000000,
+                    'purchaseRate' => 4200000,
+                    'mrp' => 5499900,
+                    'custom_fields' => ['ram' => '8GB'],
+                ],
+                [
+                    'name' => '12GB Titanium',
+                    'sku' => 'PHN-12G-TIT',
+                    'barcode' => '8900001002',
+                    'sellingPrice' => 6000000,
+                    'purchaseRate' => 5000000,
+                    'mrp' => 6499900,
+                    'custom_fields' => ['ram' => '12GB'],
+                ],
+            ],
+        ])->assertStatus(201);
+
+        $product = $createRes->json('data.product');
+        $productId = (string) $product['productId'];
+        $this->assertSame(['processor' => 'Snapdragon 8'], $product['customFields']);
+        $this->assertCount(2, $product['variants']);
+        $this->assertSame(['ram' => '8GB'], $product['variants'][0]['customFields']);
+        $this->assertSame('PHN-8G-BLK', $product['variants'][0]['sku']);
+        $this->assertSame(5000000, $product['variants'][0]['sellingPrice']);
+        $this->assertSame(['ram' => '12GB'], $product['variants'][1]['customFields']);
+
+        // Disable 'ram' -> updating price without changing 'ram' preserves historical variant value; new write rejected
+        Sanctum::actingAs($this->superAdmin);
+        $this->patchJson("/api/v1/superuser/field-definitions/{$ramDef['id']}/toggle", [
+            'is_enabled' => false,
+        ])->assertStatus(200);
+
+        Sanctum::actingAs($this->ownerA);
+        $v0Id = (string) $product['variants'][0]['variantId'];
+        $updateOk = $this->putJson("/api/v1/products/{$productId}", [
+            'variants' => [
+                [
+                    'variantId' => $v0Id,
+                    'sellingPrice' => 4800000,
+                ],
+            ],
+        ])->assertStatus(200);
+        $this->assertSame(4800000, $updateOk->json('data.variants.0.sellingPrice'));
+        $this->assertSame(['ram' => '8GB'], $updateOk->json('data.variants.0.customFields'));
+
+        $this->putJson("/api/v1/products/{$productId}", [
+            'variants' => [
+                [
+                    'variantId' => $v0Id,
+                    'custom_fields' => ['ram' => '12GB'],
+                ],
+            ],
+        ])->assertStatus(422);
+
+        // Standalone product without definitions or custom fields continues working cleanly
+        $this->postJson('/api/v1/products', [
+            'business_id' => $this->bizA->id,
+            'name' => 'Legacy Plain Item',
+            'category_id' => 'CAT_PAINTS',
+            'subcategory_id' => 'SUB_PAINTS_WALL',
+            'variants' => [
+                ['name' => '1 Ltr', 'sellingPrice' => 25000],
+            ],
+        ])->assertStatus(201);
+    }
+
+    public function test_phase2b1_sync_commit_validates_variant_custom_fields_and_preserves_legacy_variants(): void
+    {
+        Sanctum::actingAs($this->superAdmin);
+        $this->postJson('/api/v1/superuser/field-definitions', [
+            'entity_type' => 'PRODUCT',
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_TV',
+            'field_key' => 'display_tech',
+            'field_label' => 'Display Technology',
+            'field_type' => 'DROPDOWN',
+            'options' => ['LED', 'QLED', 'OLED'],
+            'is_required' => true,
+        ])->assertStatus(201);
+
+        $this->postJson('/api/v1/superuser/field-definitions', [
+            'entity_type' => 'VARIANT',
+            'category_id' => 'SYS_CATEGORY_ELECTRONICS',
+            'subcategory_id' => 'SUB_ELEC_TV',
+            'field_key' => 'screen_size',
+            'field_label' => 'Screen Size',
+            'field_type' => 'DROPDOWN',
+            'options' => ['43"', '55"', '65"'],
+            'is_required' => true,
+        ])->assertStatus(201);
+
+        Sanctum::actingAs($this->ownerA);
+
+        // Invalid variant option in sync commit -> 422 and atomic rollback (neither product nor variant saved)
+        $this->postJson('/api/v1/sync/commit', [
+            'writes' => [
+                [
+                    'update' => [
+                        'name' => 'products/PROD-SYNC-TV-1',
+                        'fields' => [
+                            'productId' => ['stringValue' => 'PROD-SYNC-TV-1'],
+                            'businessId' => ['stringValue' => $this->bizA->id],
+                            'name' => ['stringValue' => 'Smart TV'],
+                            'categoryId' => ['stringValue' => 'SYS_CATEGORY_ELECTRONICS'],
+                            'subcategoryId' => ['stringValue' => 'SUB_ELEC_TV'],
+                            'customFields' => ['mapValue' => ['fields' => ['display_tech' => ['stringValue' => 'QLED']]]],
+                        ],
+                    ],
+                ],
+                [
+                    'update' => [
+                        'name' => 'product_variants/VAR-SYNC-TV-1',
+                        'fields' => [
+                            'variantId' => ['stringValue' => 'VAR-SYNC-TV-1'],
+                            'productId' => ['stringValue' => 'PROD-SYNC-TV-1'],
+                            'businessId' => ['stringValue' => $this->bizA->id],
+                            'name' => ['stringValue' => '99 inch'],
+                            'customFields' => ['mapValue' => ['fields' => ['screen_size' => ['stringValue' => '99"']]]],
+                        ],
+                    ],
+                ],
+            ],
+        ])->assertStatus(422);
+
+        $this->assertNull(DB::table('products')->where('id', 'PROD-SYNC-TV-1')->first());
+        $this->assertNull(DB::table('product_variants')->where('id', 'VAR-SYNC-TV-1')->first());
+
+        // Valid batch with variant written BEFORE parent product in writes array still resolves parent category/subcategory
+        $this->postJson('/api/v1/sync/commit', [
+            'writes' => [
+                [
+                    'update' => [
+                        'name' => 'product_variants/VAR-SYNC-TV-1',
+                        'fields' => [
+                            'variantId' => ['stringValue' => 'VAR-SYNC-TV-1'],
+                            'productId' => ['stringValue' => 'PROD-SYNC-TV-1'],
+                            'businessId' => ['stringValue' => $this->bizA->id],
+                            'name' => ['stringValue' => '55 inch'],
+                            'sellingPrice' => ['integerValue' => '4500000'],
+                            'customFields' => ['mapValue' => ['fields' => ['screen_size' => ['stringValue' => '55"']]]],
+                        ],
+                    ],
+                ],
+                [
+                    'update' => [
+                        'name' => 'products/PROD-SYNC-TV-1',
+                        'fields' => [
+                            'productId' => ['stringValue' => 'PROD-SYNC-TV-1'],
+                            'businessId' => ['stringValue' => $this->bizA->id],
+                            'name' => ['stringValue' => 'Smart TV'],
+                            'categoryId' => ['stringValue' => 'SYS_CATEGORY_ELECTRONICS'],
+                            'subcategoryId' => ['stringValue' => 'SUB_ELEC_TV'],
+                            'customFields' => ['mapValue' => ['fields' => ['display_tech' => ['stringValue' => 'QLED']]]],
+                        ],
+                    ],
+                ],
+            ],
+        ])->assertStatus(200);
+
+        $savedVarRow = DB::table('product_variants')->where('id', 'VAR-SYNC-TV-1')->first();
+        $this->assertNotNull($savedVarRow);
+        $savedVarFields = SyncController::decodeFields(json_decode((string) $savedVarRow->payload, true)['fields']);
+        $this->assertSame(['screen_size' => '55"'], $savedVarFields['customFields']);
+        $this->assertSame('55"', $savedVarFields['attributeValues']['customAttributes']['screen_size']);
+        $this->assertSame(4500000, $savedVarFields['sellingPrice']);
+
+        // Legacy variant without dynamic definitions preserves legacy attributeValues cleanly
+        $this->postJson('/api/v1/sync/commit', [
+            'writes' => [
+                [
+                    'update' => [
+                        'name' => 'products/PROD-SYNC-LEGACY-1',
+                        'fields' => [
+                            'productId' => ['stringValue' => 'PROD-SYNC-LEGACY-1'],
+                            'businessId' => ['stringValue' => $this->bizA->id],
+                            'name' => ['stringValue' => 'Wall Emulsion'],
+                            'categoryId' => ['stringValue' => 'CAT_PAINTS'],
+                            'subcategoryId' => ['stringValue' => 'SUB_PAINTS_WALL'],
+                        ],
+                    ],
+                ],
+                [
+                    'update' => [
+                        'name' => 'product_variants/VAR-SYNC-LEGACY-1',
+                        'fields' => [
+                            'variantId' => ['stringValue' => 'VAR-SYNC-LEGACY-1'],
+                            'productId' => ['stringValue' => 'PROD-SYNC-LEGACY-1'],
+                            'businessId' => ['stringValue' => $this->bizA->id],
+                            'name' => ['stringValue' => '20L Bucket'],
+                            'attributeValues' => ['mapValue' => ['fields' => ['packSize' => ['stringValue' => '20L']]]],
+                        ],
+                    ],
+                ],
+            ],
+        ])->assertStatus(200);
+
+        $legacyVarRow = DB::table('product_variants')->where('id', 'VAR-SYNC-LEGACY-1')->first();
+        $legacyVarFields = SyncController::decodeFields(json_decode((string) $legacyVarRow->payload, true)['fields']);
+        $this->assertSame('20L', $legacyVarFields['attributeValues']['packSize']);
     }
 
     private function createUser(string $id, string $role, string $email, ?string $businessId = null): User

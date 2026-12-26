@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Jobs\SendFcmNotificationJob;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -264,6 +265,26 @@ class SupplierRefundController extends Controller
 
         if ($result['conflict'] ?? false) {
             return ApiResponse::error('This request ID was already used for different refund details.', 409, null, 'REFUND_REQUEST_CONFLICT');
+        }
+
+        if ($result['created'] ?? false) {
+            $amtRupees = number_format(((int) $validated['amount']) / 100, 2);
+            $staffName = $user->name ?: $user->email ?: 'Staff';
+            SendFcmNotificationJob::dispatch(
+                null,
+                null,
+                'Supplier Refund Recorded',
+                "Refund of INR {$amtRupees} ({$validated['paymentMode']}) recorded by {$staffName}.",
+                [
+                    'target_screen' => 'supplier_ledger',
+                    'type' => 'supplier_refund_recorded',
+                    'refund_id' => $refundId,
+                    'supplier_id' => (string) $validated['supplierId'],
+                    'business_id' => (string) $businessId,
+                    'amount_paise' => (string) $validated['amount'],
+                ],
+                (string) $businessId
+            );
         }
 
         return ApiResponse::success($result['refund'], $result['created'] ? 'Supplier refund recorded.' : 'Supplier refund already recorded.', $result['created'] ? 201 : 200);

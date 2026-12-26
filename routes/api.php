@@ -20,6 +20,7 @@ use App\Http\Controllers\Api\V1\FinancialTransactionController;
 use App\Http\Controllers\Api\V1\HistoricalDataController;
 use App\Http\Controllers\Api\V1\InventoryController;
 use App\Http\Controllers\Api\V1\InvoiceController;
+use App\Http\Controllers\Api\V1\NotificationController;
 use App\Http\Controllers\Api\V1\OtaUpdateController;
 use App\Http\Controllers\Api\V1\PaymentWebhookController;
 use App\Http\Controllers\Api\V1\PayrollController;
@@ -56,9 +57,10 @@ Route::prefix('v1')->group(function () {
 
     // Public OTA Update Check, Release Catalog & Package Download Routes
     Route::prefix('updates')->group(function () {
-        Route::get('/check', [OtaUpdateController::class, 'check']);
-        Route::get('/releases', [OtaUpdateController::class, 'releases']);
+        Route::get('/check', [OtaUpdateController::class, 'check'])->middleware('throttle:ota-check');
+        Route::get('/releases', [OtaUpdateController::class, 'releases'])->middleware('throttle:ota-check');
         Route::get('/download/{release}', [OtaUpdateController::class, 'download'])
+            ->middleware('throttle:ota-download')
             ->name('api.v1.updates.download');
     });
     Route::get('/business-types', [BusinessTypeController::class, 'types']);
@@ -92,16 +94,18 @@ Route::prefix('v1')->group(function () {
     });
     // Signed Payment Gateway Webhooks (signature-verified server-to-server)
     Route::post('/webhooks/payments/{gateway}', [PaymentWebhookController::class, 'handle'])
+        ->withoutMiddleware(['throttle:api'])
+        ->middleware('throttle:webhooks')
         ->whereIn('gateway', ['paytm', 'razorpay', 'PAYTM', 'RAZORPAY']);
 
     // Public Authentication & Registration Routes
     Route::prefix('auth')->group(function () {
-        Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:10,1');
-        Route::post('/email-otp/resend', [AuthController::class, 'resendOtp'])->middleware('throttle:6,1');
-        Route::post('/email-otp/verify', [AuthController::class, 'verifyOtp'])->middleware('throttle:15,1');
-        Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1')->name('login');
-        Route::post('/forgot-password/send-otp', [AuthController::class, 'sendForgotPasswordOtp'])->middleware('throttle:10,1');
-        Route::post('/forgot-password/reset', [AuthController::class, 'resetPasswordWithOtp'])->middleware('throttle:10,1');
+        Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:register');
+        Route::post('/email-otp/resend', [AuthController::class, 'resendOtp'])->middleware('throttle:otp-send');
+        Route::post('/email-otp/verify', [AuthController::class, 'verifyOtp'])->middleware('throttle:otp-verify');
+        Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:login')->name('login');
+        Route::post('/forgot-password/send-otp', [AuthController::class, 'sendForgotPasswordOtp'])->middleware('throttle:otp-send');
+        Route::post('/forgot-password/reset', [AuthController::class, 'resetPasswordWithOtp'])->middleware('throttle:otp-verify');
 
         // Authenticated Session Routes
         Route::middleware(['auth:sanctum', 'active'])->group(function () {
@@ -111,7 +115,7 @@ Route::prefix('v1')->group(function () {
     });
 
     // SQLite Outbox / Document Synchronization to Central MySQL
-    Route::withoutMiddleware(['throttle:api'])->middleware(['auth:sanctum', 'active'])->group(function () {
+    Route::withoutMiddleware(['throttle:api'])->middleware(['auth:sanctum', 'active', 'throttle:sync'])->group(function () {
         Route::post('/sync/documents:commit', [SyncController::class, 'commit']);
         Route::post('/sync/commit', [SyncController::class, 'commit']);
         Route::get('/sync/documents/{collection}/{id}', [SyncController::class, 'getDocument']);
@@ -138,11 +142,20 @@ Route::prefix('v1')->group(function () {
         Route::post('/telemetry/error', [TelemetryController::class, 'reportError'])->middleware('throttle:30,1');
         Route::post('/telemetry/sync-diagnostic', [TelemetryController::class, 'uploadSyncDiagnostic']);
         Route::post('/telemetry/local-sql-chunk', [TelemetryController::class, 'uploadLocalSqlChunk'])
-            ->withoutMiddleware(['throttle:api']);
+            ->withoutMiddleware(['throttle:api'])
+            ->middleware('throttle:telemetry-chunk');
 
         // Firebase Cloud Messaging (FCM) Device Token Registration
         Route::post('/fcm/token', [FcmTokenController::class, 'store']);
         Route::delete('/fcm/token', [FcmTokenController::class, 'destroy']);
+
+        // In-App Notification Center (accessible on Desktop, Web & Mobile even if subscription expired)
+        Route::prefix('notifications')->group(function () {
+            Route::get('/', [NotificationController::class, 'index']);
+            Route::get('/unread-count', [NotificationController::class, 'unreadCount']);
+            Route::post('/read-all', [NotificationController::class, 'markAllRead']);
+            Route::post('/{id}/read', [NotificationController::class, 'markRead']);
+        });
 
         // Customer Subscription, Queue, Payment & Offline License APIs (always accessible even when expired)
         Route::prefix('subscriptions')->group(function () {
@@ -254,6 +267,8 @@ Route::prefix('v1')->group(function () {
                 ->middleware('permission:purchase.create,purchase');
             Route::get('/purchases/{id}', [PurchaseController::class, 'show'])
                 ->middleware('permission:purchase.read,purchase.view,purchase,reports,reports.read,reports.view');
+            Route::put('/purchases/{id}', [PurchaseController::class, 'update'])
+                ->middleware('permission:purchase.create,purchase.update,purchase');
             Route::post('/purchases/{id}/approve', [PurchaseController::class, 'approve'])
                 ->middleware('permission:purchase.approve');
 
@@ -544,20 +559,20 @@ Route::prefix('v1')->group(function () {
             Route::get('/sync/sessions/{sessionId}/diagnostic', [SyncReplayController::class, 'getRemoteDiagnostic']);
             Route::get('/sync/sessions/{sessionId}/download', [SyncReplayController::class, 'downloadDiagnostic']);
 
-            // Batched Data Backup, Export, Online LocalSQL & Restore
-            Route::withoutMiddleware(['throttle:api'])->middleware('throttle:300,1')->prefix('data-transfer')->group(function () {
-                Route::get('/users', [SuperUserDataTransferController::class, 'users']);
-                Route::get('/manifest', [SuperUserDataTransferController::class, 'manifest']);
-                Route::get('/export-chunk', [SuperUserDataTransferController::class, 'exportChunk']);
-                Route::post('/import-prepare', [SuperUserDataTransferController::class, 'importPrepare']);
-                Route::post('/import-chunk', [SuperUserDataTransferController::class, 'importChunk']);
-                Route::post('/sessions/{sessionId}/request-local-sql', [SuperUserDataTransferController::class, 'requestLocalSqlDump']);
-                Route::get('/local-sql/{jobId}/status', [SuperUserDataTransferController::class, 'localSqlStatus']);
-                Route::get('/local-sql/{jobId}/download', [SuperUserDataTransferController::class, 'downloadLocalSql']);
-            });
-
             // SuperUser Subscription, Plans, Payments, Licensing, Kill-Switch & Gateway Administration (Platform SuperUser only)
             Route::middleware('superuser')->group(function () {
+                // Batched Data Backup, Export, Online LocalSQL & Restore (Platform SuperUser only)
+                Route::withoutMiddleware(['throttle:api'])->middleware('throttle:300,1')->prefix('data-transfer')->group(function () {
+                    Route::get('/users', [SuperUserDataTransferController::class, 'users']);
+                    Route::get('/manifest', [SuperUserDataTransferController::class, 'manifest']);
+                    Route::get('/export-chunk', [SuperUserDataTransferController::class, 'exportChunk']);
+                    Route::post('/import-prepare', [SuperUserDataTransferController::class, 'importPrepare']);
+                    Route::post('/import-chunk', [SuperUserDataTransferController::class, 'importChunk']);
+                    Route::post('/sessions/{sessionId}/request-local-sql', [SuperUserDataTransferController::class, 'requestLocalSqlDump']);
+                    Route::get('/local-sql/{jobId}/status', [SuperUserDataTransferController::class, 'localSqlStatus']);
+                    Route::get('/local-sql/{jobId}/download', [SuperUserDataTransferController::class, 'downloadLocalSql']);
+                });
+
                 Route::get('/feature-flags', [SuperUserController::class, 'featureFlags']);
                 Route::post('/feature-flags/toggle', [SuperUserController::class, 'toggleFeature']);
                 Route::post('/feature-flags', [SuperUserController::class, 'saveFeature']);
@@ -569,8 +584,12 @@ Route::prefix('v1')->group(function () {
                 Route::post('/plans', [SuperUserSubscriptionController::class, 'storePublicPlan']);
                 Route::put('/plans/{planId}', [SuperUserSubscriptionController::class, 'updatePublicPlan'])->whereNumber('planId');
                 Route::patch('/plans/{planId}/status', [SuperUserSubscriptionController::class, 'togglePlanStatus'])->whereNumber('planId');
+                Route::get('/plans/{planId}/dependencies', [SuperUserSubscriptionController::class, 'checkPlanDependencies'])->whereNumber('planId');
+                Route::delete('/plans/{planId}', [SuperUserSubscriptionController::class, 'destroyPlan'])->whereNumber('planId');
                 Route::post('/plans/private', [SuperUserSubscriptionController::class, 'storePrivatePlan']);
                 Route::post('/plans/perpetual', [SuperUserSubscriptionController::class, 'storePerpetualPlan']);
+
+                Route::get('/businesses/search', [SuperUserController::class, 'searchBusinesses']);
 
                 Route::get('/businesses/{businessId}/subscriptions', [SuperUserSubscriptionController::class, 'businessOverview']);
                 Route::get('/businesses/{businessId}/subscription-audits', [SuperUserSubscriptionController::class, 'businessAudits']);
@@ -611,6 +630,8 @@ Route::prefix('v1')->group(function () {
                 Route::post('/field-definitions', [ProductFieldDefinitionController::class, 'storeSuperUser']);
                 Route::put('/field-definitions/{id}', [ProductFieldDefinitionController::class, 'updateSuperUser']);
                 Route::patch('/field-definitions/{id}/toggle', [ProductFieldDefinitionController::class, 'toggleSuperUser']);
+                Route::get('/field-definitions/{id}/dependencies', [ProductFieldDefinitionController::class, 'dependenciesSuperUser']);
+                Route::delete('/field-definitions/{id}', [ProductFieldDefinitionController::class, 'destroySuperUser']);
                 Route::post('/field-definitions/reorder', [ProductFieldDefinitionController::class, 'reorderSuperUser']);
             });
 
@@ -621,38 +642,46 @@ Route::prefix('v1')->group(function () {
                 Route::get('/audit-logs', [SuperAdminMasterDataController::class, 'auditLogs']);
 
                 Route::get('/business-types', [SuperAdminMasterDataController::class, 'businessTypes']);
-                Route::post('/business-types', [SuperAdminMasterDataController::class, 'storeBusinessType']);
-                Route::put('/business-types/{id}', [SuperAdminMasterDataController::class, 'updateBusinessType']);
-                Route::delete('/business-types/{id}', [SuperAdminMasterDataController::class, 'destroyBusinessType']);
-
                 Route::get('/outlet-types', [SuperAdminMasterDataController::class, 'outletTypes']);
-                Route::post('/outlet-types', [SuperAdminMasterDataController::class, 'storeOutletType']);
-                Route::put('/outlet-types/{id}', [SuperAdminMasterDataController::class, 'updateOutletType']);
-                Route::delete('/outlet-types/{id}', [SuperAdminMasterDataController::class, 'destroyOutletType']);
-
                 Route::get('/categories', [SuperAdminMasterDataController::class, 'categories']);
-                Route::post('/categories', [SuperAdminMasterDataController::class, 'storeCategory']);
-                Route::put('/categories/{id}', [SuperAdminMasterDataController::class, 'updateCategory']);
-                Route::delete('/categories/{id}', [SuperAdminMasterDataController::class, 'destroyCategory']);
-
                 Route::get('/subcategories', [SuperAdminMasterDataController::class, 'subcategories']);
-                Route::post('/subcategories', [SuperAdminMasterDataController::class, 'storeSubcategory']);
-                Route::put('/subcategories/{id}', [SuperAdminMasterDataController::class, 'updateSubcategory']);
-                Route::delete('/subcategories/{id}', [SuperAdminMasterDataController::class, 'destroySubcategory']);
-
                 Route::get('/brands', [SuperAdminMasterDataController::class, 'brands']);
-                Route::post('/brands', [SuperAdminMasterDataController::class, 'storeBrand']);
-                Route::put('/brands/{id}', [SuperAdminMasterDataController::class, 'updateBrand']);
-                Route::delete('/brands/{id}', [SuperAdminMasterDataController::class, 'destroyBrand']);
-
-                // Central Products Catalogue
                 Route::get('/products', [SuperAdminMasterDataController::class, 'centralProducts']);
                 Route::get('/products/{id}', [SuperAdminMasterDataController::class, 'showCentralProduct']);
-                Route::post('/products', [SuperAdminMasterDataController::class, 'storeCentralProduct']);
-                Route::put('/products/{id}', [SuperAdminMasterDataController::class, 'updateCentralProduct']);
-                Route::post('/products/{id}/archive', [SuperAdminMasterDataController::class, 'archiveCentralProduct']);
-                Route::post('/products/{id}/restore', [SuperAdminMasterDataController::class, 'restoreCentralProduct']);
-                Route::delete('/products/{id}', [SuperAdminMasterDataController::class, 'destroyCentralProduct']);
+
+                Route::middleware('superuser')->group(function () {
+                    Route::post('/business-types', [SuperAdminMasterDataController::class, 'storeBusinessType']);
+                    Route::put('/business-types/{id}', [SuperAdminMasterDataController::class, 'updateBusinessType']);
+                    Route::get('/business-types/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkBusinessTypeDependencies']);
+                    Route::delete('/business-types/{id}', [SuperAdminMasterDataController::class, 'destroyBusinessType']);
+
+                    Route::post('/outlet-types', [SuperAdminMasterDataController::class, 'storeOutletType']);
+                    Route::put('/outlet-types/{id}', [SuperAdminMasterDataController::class, 'updateOutletType']);
+                    Route::get('/outlet-types/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkOutletTypeDependencies']);
+                    Route::delete('/outlet-types/{id}', [SuperAdminMasterDataController::class, 'destroyOutletType']);
+
+                    Route::post('/categories', [SuperAdminMasterDataController::class, 'storeCategory']);
+                    Route::put('/categories/{id}', [SuperAdminMasterDataController::class, 'updateCategory']);
+                    Route::get('/categories/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkCategoryDependencies']);
+                    Route::delete('/categories/{id}', [SuperAdminMasterDataController::class, 'destroyCategory']);
+
+                    Route::post('/subcategories', [SuperAdminMasterDataController::class, 'storeSubcategory']);
+                    Route::put('/subcategories/{id}', [SuperAdminMasterDataController::class, 'updateSubcategory']);
+                    Route::get('/subcategories/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkSubcategoryDependencies']);
+                    Route::delete('/subcategories/{id}', [SuperAdminMasterDataController::class, 'destroySubcategory']);
+
+                    Route::post('/brands', [SuperAdminMasterDataController::class, 'storeBrand']);
+                    Route::put('/brands/{id}', [SuperAdminMasterDataController::class, 'updateBrand']);
+                    Route::get('/brands/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkBrandDependencies']);
+                    Route::delete('/brands/{id}', [SuperAdminMasterDataController::class, 'destroyBrand']);
+
+                    Route::post('/products', [SuperAdminMasterDataController::class, 'storeCentralProduct']);
+                    Route::put('/products/{id}', [SuperAdminMasterDataController::class, 'updateCentralProduct']);
+                    Route::post('/products/{id}/archive', [SuperAdminMasterDataController::class, 'archiveCentralProduct']);
+                    Route::post('/products/{id}/restore', [SuperAdminMasterDataController::class, 'restoreCentralProduct']);
+                    Route::get('/products/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkCentralProductDependencies']);
+                    Route::delete('/products/{id}', [SuperAdminMasterDataController::class, 'destroyCentralProduct']);
+                });
             });
         });
 
@@ -701,64 +730,77 @@ Route::prefix('v1')->group(function () {
         Route::post('/master-data/upload-image', [SuperAdminMasterDataController::class, 'uploadImage']);
         Route::get('/audit-logs', [SuperAdminMasterDataController::class, 'auditLogs']);
 
-        // Business Types
         Route::get('/business-types', [SuperAdminMasterDataController::class, 'businessTypes']);
-        Route::post('/business-types', [SuperAdminMasterDataController::class, 'storeBusinessType']);
-        Route::put('/business-types/{id}', [SuperAdminMasterDataController::class, 'updateBusinessType']);
-        Route::delete('/business-types/{id}', [SuperAdminMasterDataController::class, 'destroyBusinessType']);
-
-        // Outlet Types
         Route::get('/outlet-types', [SuperAdminMasterDataController::class, 'outletTypes']);
-        Route::post('/outlet-types', [SuperAdminMasterDataController::class, 'storeOutletType']);
-        Route::put('/outlet-types/{id}', [SuperAdminMasterDataController::class, 'updateOutletType']);
-        Route::delete('/outlet-types/{id}', [SuperAdminMasterDataController::class, 'destroyOutletType']);
-
-        // Product Categories
         Route::get('/categories', [SuperAdminMasterDataController::class, 'categories']);
-        Route::post('/categories', [SuperAdminMasterDataController::class, 'storeCategory']);
-        Route::put('/categories/{id}', [SuperAdminMasterDataController::class, 'updateCategory']);
-        Route::delete('/categories/{id}', [SuperAdminMasterDataController::class, 'destroyCategory']);
-
-        // Product Subcategories
         Route::get('/subcategories', [SuperAdminMasterDataController::class, 'subcategories']);
-        Route::post('/subcategories', [SuperAdminMasterDataController::class, 'storeSubcategory']);
-        Route::put('/subcategories/{id}', [SuperAdminMasterDataController::class, 'updateSubcategory']);
-        Route::delete('/subcategories/{id}', [SuperAdminMasterDataController::class, 'destroySubcategory']);
-
-        // Brands
         Route::get('/brands', [SuperAdminMasterDataController::class, 'brands']);
-        Route::post('/brands', [SuperAdminMasterDataController::class, 'storeBrand']);
-        Route::put('/brands/{id}', [SuperAdminMasterDataController::class, 'updateBrand']);
-        Route::delete('/brands/{id}', [SuperAdminMasterDataController::class, 'destroyBrand']);
-
-        // Central Products Catalogue
         Route::get('/products', [SuperAdminMasterDataController::class, 'centralProducts']);
         Route::get('/products/{id}', [SuperAdminMasterDataController::class, 'showCentralProduct']);
-        Route::post('/products', [SuperAdminMasterDataController::class, 'storeCentralProduct']);
-        Route::put('/products/{id}', [SuperAdminMasterDataController::class, 'updateCentralProduct']);
-        Route::post('/products/{id}/archive', [SuperAdminMasterDataController::class, 'archiveCentralProduct']);
-        Route::post('/products/{id}/restore', [SuperAdminMasterDataController::class, 'restoreCentralProduct']);
-        Route::delete('/products/{id}', [SuperAdminMasterDataController::class, 'destroyCentralProduct']);
-
-        // Phase 3: Units & Conversions
         Route::get('/units', [SuperAdminMasterDataController::class, 'units']);
         Route::get('/unit-conversions', [SuperAdminMasterDataController::class, 'unitConversions']);
-        Route::post('/unit-conversions', [SuperAdminMasterDataController::class, 'storeUnitConversion']);
-        Route::put('/unit-conversions/{id}', [SuperAdminMasterDataController::class, 'updateUnitConversion']);
-        Route::delete('/unit-conversions/{id}', [SuperAdminMasterDataController::class, 'destroyUnitConversion']);
         Route::post('/unit-conversions/convert', [SuperAdminMasterDataController::class, 'convertUnit']);
-
-        // Phase 3: Specification Templates
         Route::get('/specification-templates', [SuperAdminMasterDataController::class, 'specificationTemplates']);
-        Route::post('/specification-templates', [SuperAdminMasterDataController::class, 'storeSpecificationTemplate']);
-        Route::put('/specification-templates/{id}', [SuperAdminMasterDataController::class, 'updateSpecificationTemplate']);
-        Route::delete('/specification-templates/{id}', [SuperAdminMasterDataController::class, 'destroySpecificationTemplate']);
-
-        // Phase 3: Central Product Variants
         Route::get('/products/{productId}/variants', [SuperAdminMasterDataController::class, 'productVariants']);
-        Route::post('/products/{productId}/variants', [SuperAdminMasterDataController::class, 'storeProductVariant']);
-        Route::put('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'updateProductVariant']);
-        Route::delete('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'destroyProductVariant']);
+
+        // Global Master Data mutations, lifecycle toggles, dependency previews & safe deletions (Platform SuperUser only)
+        Route::middleware('superuser')->group(function () {
+            // Business Types
+            Route::post('/business-types', [SuperAdminMasterDataController::class, 'storeBusinessType']);
+            Route::put('/business-types/{id}', [SuperAdminMasterDataController::class, 'updateBusinessType']);
+            Route::get('/business-types/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkBusinessTypeDependencies']);
+            Route::delete('/business-types/{id}', [SuperAdminMasterDataController::class, 'destroyBusinessType']);
+
+            // Outlet Types
+            Route::post('/outlet-types', [SuperAdminMasterDataController::class, 'storeOutletType']);
+            Route::put('/outlet-types/{id}', [SuperAdminMasterDataController::class, 'updateOutletType']);
+            Route::get('/outlet-types/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkOutletTypeDependencies']);
+            Route::delete('/outlet-types/{id}', [SuperAdminMasterDataController::class, 'destroyOutletType']);
+
+            // Product Categories
+            Route::post('/categories', [SuperAdminMasterDataController::class, 'storeCategory']);
+            Route::put('/categories/{id}', [SuperAdminMasterDataController::class, 'updateCategory']);
+            Route::get('/categories/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkCategoryDependencies']);
+            Route::delete('/categories/{id}', [SuperAdminMasterDataController::class, 'destroyCategory']);
+
+            // Product Subcategories
+            Route::post('/subcategories', [SuperAdminMasterDataController::class, 'storeSubcategory']);
+            Route::put('/subcategories/{id}', [SuperAdminMasterDataController::class, 'updateSubcategory']);
+            Route::get('/subcategories/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkSubcategoryDependencies']);
+            Route::delete('/subcategories/{id}', [SuperAdminMasterDataController::class, 'destroySubcategory']);
+
+            // Brands
+            Route::post('/brands', [SuperAdminMasterDataController::class, 'storeBrand']);
+            Route::put('/brands/{id}', [SuperAdminMasterDataController::class, 'updateBrand']);
+            Route::get('/brands/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkBrandDependencies']);
+            Route::delete('/brands/{id}', [SuperAdminMasterDataController::class, 'destroyBrand']);
+
+            // Central Products Catalogue
+            Route::post('/products', [SuperAdminMasterDataController::class, 'storeCentralProduct']);
+            Route::put('/products/{id}', [SuperAdminMasterDataController::class, 'updateCentralProduct']);
+            Route::post('/products/{id}/archive', [SuperAdminMasterDataController::class, 'archiveCentralProduct']);
+            Route::post('/products/{id}/restore', [SuperAdminMasterDataController::class, 'restoreCentralProduct']);
+            Route::get('/products/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkCentralProductDependencies']);
+            Route::delete('/products/{id}', [SuperAdminMasterDataController::class, 'destroyCentralProduct']);
+
+            // Phase 3: Unit Conversions
+            Route::post('/unit-conversions', [SuperAdminMasterDataController::class, 'storeUnitConversion']);
+            Route::put('/unit-conversions/{id}', [SuperAdminMasterDataController::class, 'updateUnitConversion']);
+            Route::get('/unit-conversions/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkUnitConversionDependencies']);
+            Route::delete('/unit-conversions/{id}', [SuperAdminMasterDataController::class, 'destroyUnitConversion']);
+
+            // Phase 3: Specification Templates
+            Route::post('/specification-templates', [SuperAdminMasterDataController::class, 'storeSpecificationTemplate']);
+            Route::put('/specification-templates/{id}', [SuperAdminMasterDataController::class, 'updateSpecificationTemplate']);
+            Route::get('/specification-templates/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkSpecificationTemplateDependencies']);
+            Route::delete('/specification-templates/{id}', [SuperAdminMasterDataController::class, 'destroySpecificationTemplate']);
+
+            // Phase 3: Central Product Variants
+            Route::post('/products/{productId}/variants', [SuperAdminMasterDataController::class, 'storeProductVariant']);
+            Route::put('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'updateProductVariant']);
+            Route::get('/products/{productId}/variants/{variantId}/dependencies', [SuperAdminMasterDataController::class, 'checkProductVariantDependencies']);
+            Route::delete('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'destroyProductVariant']);
+        });
 
         // Terms & Conditions Management
         Route::get('/terms', [SuperAdminTermsController::class, 'index']);
@@ -779,64 +821,76 @@ Route::middleware(['auth:sanctum', 'active', 'admin'])->prefix('super-admin')->g
     Route::post('/master-data/upload-image', [SuperAdminMasterDataController::class, 'uploadImage']);
     Route::get('/audit-logs', [SuperAdminMasterDataController::class, 'auditLogs']);
 
-    // Business Types
     Route::get('/business-types', [SuperAdminMasterDataController::class, 'businessTypes']);
-    Route::post('/business-types', [SuperAdminMasterDataController::class, 'storeBusinessType']);
-    Route::put('/business-types/{id}', [SuperAdminMasterDataController::class, 'updateBusinessType']);
-    Route::delete('/business-types/{id}', [SuperAdminMasterDataController::class, 'destroyBusinessType']);
-
-    // Outlet Types
     Route::get('/outlet-types', [SuperAdminMasterDataController::class, 'outletTypes']);
-    Route::post('/outlet-types', [SuperAdminMasterDataController::class, 'storeOutletType']);
-    Route::put('/outlet-types/{id}', [SuperAdminMasterDataController::class, 'updateOutletType']);
-    Route::delete('/outlet-types/{id}', [SuperAdminMasterDataController::class, 'destroyOutletType']);
-
-    // Product Categories
     Route::get('/categories', [SuperAdminMasterDataController::class, 'categories']);
-    Route::post('/categories', [SuperAdminMasterDataController::class, 'storeCategory']);
-    Route::put('/categories/{id}', [SuperAdminMasterDataController::class, 'updateCategory']);
-    Route::delete('/categories/{id}', [SuperAdminMasterDataController::class, 'destroyCategory']);
-
-    // Product Subcategories
     Route::get('/subcategories', [SuperAdminMasterDataController::class, 'subcategories']);
-    Route::post('/subcategories', [SuperAdminMasterDataController::class, 'storeSubcategory']);
-    Route::put('/subcategories/{id}', [SuperAdminMasterDataController::class, 'updateSubcategory']);
-    Route::delete('/subcategories/{id}', [SuperAdminMasterDataController::class, 'destroySubcategory']);
-
-    // Brands
     Route::get('/brands', [SuperAdminMasterDataController::class, 'brands']);
-    Route::post('/brands', [SuperAdminMasterDataController::class, 'storeBrand']);
-    Route::put('/brands/{id}', [SuperAdminMasterDataController::class, 'updateBrand']);
-    Route::delete('/brands/{id}', [SuperAdminMasterDataController::class, 'destroyBrand']);
-
-    // Central Products Catalogue
     Route::get('/products', [SuperAdminMasterDataController::class, 'centralProducts']);
     Route::get('/products/{id}', [SuperAdminMasterDataController::class, 'showCentralProduct']);
-    Route::post('/products', [SuperAdminMasterDataController::class, 'storeCentralProduct']);
-    Route::put('/products/{id}', [SuperAdminMasterDataController::class, 'updateCentralProduct']);
-    Route::post('/products/{id}/archive', [SuperAdminMasterDataController::class, 'archiveCentralProduct']);
-    Route::post('/products/{id}/restore', [SuperAdminMasterDataController::class, 'restoreCentralProduct']);
-    Route::delete('/products/{id}', [SuperAdminMasterDataController::class, 'destroyCentralProduct']);
-
-    // Phase 3: Units & Conversions
     Route::get('/units', [SuperAdminMasterDataController::class, 'units']);
     Route::get('/unit-conversions', [SuperAdminMasterDataController::class, 'unitConversions']);
-    Route::post('/unit-conversions', [SuperAdminMasterDataController::class, 'storeUnitConversion']);
-    Route::put('/unit-conversions/{id}', [SuperAdminMasterDataController::class, 'updateUnitConversion']);
-    Route::delete('/unit-conversions/{id}', [SuperAdminMasterDataController::class, 'destroyUnitConversion']);
     Route::post('/unit-conversions/convert', [SuperAdminMasterDataController::class, 'convertUnit']);
-
-    // Phase 3: Specification Templates
     Route::get('/specification-templates', [SuperAdminMasterDataController::class, 'specificationTemplates']);
-    Route::post('/specification-templates', [SuperAdminMasterDataController::class, 'storeSpecificationTemplate']);
-    Route::put('/specification-templates/{id}', [SuperAdminMasterDataController::class, 'updateSpecificationTemplate']);
-    Route::delete('/specification-templates/{id}', [SuperAdminMasterDataController::class, 'destroySpecificationTemplate']);
-
-    // Phase 3: Central Product Variants
     Route::get('/products/{productId}/variants', [SuperAdminMasterDataController::class, 'productVariants']);
-    Route::post('/products/{productId}/variants', [SuperAdminMasterDataController::class, 'storeProductVariant']);
-    Route::put('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'updateProductVariant']);
-    Route::delete('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'destroyProductVariant']);
+
+    Route::middleware('superuser')->group(function () {
+        // Business Types
+        Route::post('/business-types', [SuperAdminMasterDataController::class, 'storeBusinessType']);
+        Route::put('/business-types/{id}', [SuperAdminMasterDataController::class, 'updateBusinessType']);
+        Route::get('/business-types/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkBusinessTypeDependencies']);
+        Route::delete('/business-types/{id}', [SuperAdminMasterDataController::class, 'destroyBusinessType']);
+
+        // Outlet Types
+        Route::post('/outlet-types', [SuperAdminMasterDataController::class, 'storeOutletType']);
+        Route::put('/outlet-types/{id}', [SuperAdminMasterDataController::class, 'updateOutletType']);
+        Route::get('/outlet-types/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkOutletTypeDependencies']);
+        Route::delete('/outlet-types/{id}', [SuperAdminMasterDataController::class, 'destroyOutletType']);
+
+        // Product Categories
+        Route::post('/categories', [SuperAdminMasterDataController::class, 'storeCategory']);
+        Route::put('/categories/{id}', [SuperAdminMasterDataController::class, 'updateCategory']);
+        Route::get('/categories/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkCategoryDependencies']);
+        Route::delete('/categories/{id}', [SuperAdminMasterDataController::class, 'destroyCategory']);
+
+        // Product Subcategories
+        Route::post('/subcategories', [SuperAdminMasterDataController::class, 'storeSubcategory']);
+        Route::put('/subcategories/{id}', [SuperAdminMasterDataController::class, 'updateSubcategory']);
+        Route::get('/subcategories/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkSubcategoryDependencies']);
+        Route::delete('/subcategories/{id}', [SuperAdminMasterDataController::class, 'destroySubcategory']);
+
+        // Brands
+        Route::post('/brands', [SuperAdminMasterDataController::class, 'storeBrand']);
+        Route::put('/brands/{id}', [SuperAdminMasterDataController::class, 'updateBrand']);
+        Route::get('/brands/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkBrandDependencies']);
+        Route::delete('/brands/{id}', [SuperAdminMasterDataController::class, 'destroyBrand']);
+
+        // Central Products Catalogue
+        Route::post('/products', [SuperAdminMasterDataController::class, 'storeCentralProduct']);
+        Route::put('/products/{id}', [SuperAdminMasterDataController::class, 'updateCentralProduct']);
+        Route::post('/products/{id}/archive', [SuperAdminMasterDataController::class, 'archiveCentralProduct']);
+        Route::post('/products/{id}/restore', [SuperAdminMasterDataController::class, 'restoreCentralProduct']);
+        Route::get('/products/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkCentralProductDependencies']);
+        Route::delete('/products/{id}', [SuperAdminMasterDataController::class, 'destroyCentralProduct']);
+
+        // Phase 3: Unit Conversions
+        Route::post('/unit-conversions', [SuperAdminMasterDataController::class, 'storeUnitConversion']);
+        Route::put('/unit-conversions/{id}', [SuperAdminMasterDataController::class, 'updateUnitConversion']);
+        Route::get('/unit-conversions/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkUnitConversionDependencies']);
+        Route::delete('/unit-conversions/{id}', [SuperAdminMasterDataController::class, 'destroyUnitConversion']);
+
+        // Phase 3: Specification Templates
+        Route::post('/specification-templates', [SuperAdminMasterDataController::class, 'storeSpecificationTemplate']);
+        Route::put('/specification-templates/{id}', [SuperAdminMasterDataController::class, 'updateSpecificationTemplate']);
+        Route::get('/specification-templates/{id}/dependencies', [SuperAdminMasterDataController::class, 'checkSpecificationTemplateDependencies']);
+        Route::delete('/specification-templates/{id}', [SuperAdminMasterDataController::class, 'destroySpecificationTemplate']);
+
+        // Phase 3: Central Product Variants
+        Route::post('/products/{productId}/variants', [SuperAdminMasterDataController::class, 'storeProductVariant']);
+        Route::put('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'updateProductVariant']);
+        Route::get('/products/{productId}/variants/{variantId}/dependencies', [SuperAdminMasterDataController::class, 'checkProductVariantDependencies']);
+        Route::delete('/products/{productId}/variants/{variantId}', [SuperAdminMasterDataController::class, 'destroyProductVariant']);
+    });
 
     // Terms & Conditions Management
     Route::get('/terms', [SuperAdminTermsController::class, 'index']);

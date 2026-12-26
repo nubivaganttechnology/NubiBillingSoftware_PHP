@@ -11,13 +11,13 @@ Route::get('/', function () {
         'version' => '1.0.0',
         'health' => '/up',
     ]);
-});
+})->middleware('throttle:web-public');
 
 Route::get('/checkout/subscriptions/{paymentId}', [SubscriptionCheckoutController::class, 'show'])
-    ->middleware('signed')
+    ->middleware(['signed', 'throttle:web-public'])
     ->name('subscription.checkout.show');
 Route::post('/checkout/subscriptions/{paymentId}/complete', [SubscriptionCheckoutController::class, 'complete'])
-    ->middleware('signed')
+    ->middleware(['signed', 'throttle:web-public'])
     ->name('subscription.checkout.complete');
 
 // Resilient routes for Super Admin / Master Data without /api/v1 prefix

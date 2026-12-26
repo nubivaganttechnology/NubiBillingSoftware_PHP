@@ -4,6 +4,9 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Jobs\SendFcmNotificationJob;
+use App\Services\ApiIdempotencyService;
+use App\Services\IdempotencyAbortResponseException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -407,11 +410,15 @@ class CustomerController extends Controller
             'creditLimitPaise' => ['nullable', 'integer', 'min:0'],
             'opening_balance_paise' => ['nullable', 'integer'],
             'openingBalancePaise' => ['nullable', 'integer'],
+            'idempotency_key' => ['nullable', 'string', 'max:120'],
         ]);
 
         $businessId = trim((string) ($request->input('business_id') ?? $request->input('businessId') ?? $request->header('X-Business-Id') ?? ''));
         if (! $businessId && $user) {
             $businessId = (string) ($user->defaultBusinessId() ?? '');
+        }
+        if ($businessId === '' || ($user && ! $user->canAccessBusiness($businessId))) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
         }
         $outletId = $request->input('outlet_id') ?? $request->input('outletId') ?? $request->header('X-Outlet-Id');
         if (strtoupper((string) $user->role) === 'STAFF' && empty($outletId)) {
@@ -423,89 +430,96 @@ class CustomerController extends Controller
         $gstin = $request->filled('gstin') ? strtoupper(trim((string) $request->input('gstin'))) : null;
         $address = $request->filled('address') ? trim((string) $request->input('address')) : null;
         $stateCode = $request->input('state_code') ?? $request->input('stateCode');
+        $stateCode = $stateCode !== null && trim((string) $stateCode) !== '' ? trim((string) $stateCode) : null;
         $creditLimitPaise = $request->input('credit_limit_paise') ?? $request->input('creditLimitPaise');
         $openingBalance = (int) ($request->input('opening_balance_paise') ?? $request->input('openingBalancePaise') ?? 0);
 
-        // Check phone duplication within the same business
-        $duplicate = DB::table('customers')
-            ->where('business_id', $businessId)
-            ->where('is_deleted', 0)
-            ->where(function ($q) use ($phone) {
-                $q->where('payload->fields->phone', $phone)
-                    ->orWhere('payload->fields->phone', "+91$phone");
-            })
-            ->first();
-
-        if ($duplicate) {
-            return ApiResponse::error('A customer with this phone number already exists.', 422, 'CUSTOMER_PHONE_DUPLICATE', [
-                'phone' => ['A customer with this phone number already exists.'],
-            ]);
-        }
-
-        $customerId = 'CUS-'.strtoupper(Str::random(12));
-        $duePaise = $openingBalance > 0 ? $openingBalance : 0;
-        $advancePaise = $openingBalance < 0 ? abs($openingBalance) : 0;
-        $now = now()->toISOString();
-        $nowDb = now();
-
-        $customerFields = [
-            'customerId' => $customerId,
-            'businessId' => $businessId,
-            'outletId' => $outletId,
-            'tenantId' => $userId,
-            'name' => $name,
-            'customerName' => $name,
-            'nameLower' => strtolower($name),
+        $idempotencyService = app(ApiIdempotencyService::class);
+        $idempotencyKey = $idempotencyService->resolveKey($request);
+        $canonicalPayload = [
+            'business_id' => $businessId,
+            'outlet_id' => $outletId !== null && trim((string) $outletId) !== '' ? trim((string) $outletId) : null,
+            'name' => strtolower($name),
             'phone' => $phone,
             'email' => $email,
             'gstin' => $gstin,
             'address' => $address,
-            'stateCode' => $stateCode,
-            'creditLimitPaise' => $creditLimitPaise ? (int) $creditLimitPaise : null,
-            'duePaise' => $duePaise,
-            'advancePaise' => $advancePaise,
-            'status' => 'ACTIVE',
-            'createdAt' => $now,
-            'updatedAt' => $now,
-            'createdBy' => $userId,
-            'updatedBy' => $userId,
+            'state_code' => $stateCode,
+            'credit_limit_paise' => $creditLimitPaise !== null ? (int) $creditLimitPaise : null,
+            'opening_balance_paise' => $openingBalance,
         ];
 
-        DB::transaction(function () use (
-            $customerId,
-            $businessId,
-            $outletId,
-            $userId,
-            $nowDb,
-            $now,
-            $customerFields,
-            $duePaise,
-            $advancePaise,
-            $openingBalance
-        ) {
-            // 1. Insert customer record
-            DB::table('customers')->insert([
-                'id' => $customerId,
-                'document_path' => "customers/$customerId",
-                'business_id' => $businessId,
-                'outlet_id' => $outletId,
-                'status' => 'ACTIVE',
-                'is_deleted' => 0,
-                'created_at' => $nowDb,
-                'updated_at' => $nowDb,
-                'payload' => json_encode([
-                    '_documentId' => $customerId,
-                    '_documentPath' => "customers/$customerId",
-                    'fields' => $customerFields,
-                ]),
-            ]);
+        return $idempotencyService->execute(
+            userId: $userId,
+            businessId: $businessId,
+            operation: 'customer_create',
+            idempotencyKey: $idempotencyKey,
+            canonicalPayload: $canonicalPayload,
+            callback: function () use (
+                $businessId,
+                $outletId,
+                $userId,
+                $name,
+                $phone,
+                $email,
+                $gstin,
+                $address,
+                $stateCode,
+                $creditLimitPaise,
+                $openingBalance
+            ): array {
+                // Check phone duplication within the same business
+                $duplicate = DB::table('customers')
+                    ->where('business_id', $businessId)
+                    ->where('is_deleted', 0)
+                    ->where(function ($q) use ($phone) {
+                        $q->where('payload->fields->phone', $phone)
+                            ->orWhere('payload->fields->phone', "+91$phone");
+                    })
+                    ->first();
 
-            // 2. Insert initial balance record
-            $balanceDocId = "{$businessId}_{$outletId}_{$customerId}";
-            DB::table('customer_balances')->updateOrInsert(
-                ['id' => $balanceDocId],
-                [
-                    'document_path' => "customer_balances/$balanceDocId",
+                if ($duplicate) {
+                    throw new IdempotencyAbortResponseException(ApiResponse::error(
+                        'A customer with this phone number already exists.',
+                        422,
+                        ['phone' => ['A customer with this phone number already exists.']],
+                        'CUSTOMER_PHONE_DUPLICATE'
+                    ));
+                }
+
+                $customerId = 'CUS-'.strtoupper(Str::random(12));
+                $duePaise = $openingBalance > 0 ? $openingBalance : 0;
+                $advancePaise = $openingBalance < 0 ? abs($openingBalance) : 0;
+                $now = now()->toISOString();
+                $nowDb = now();
+
+                $customerFields = [
+                    'customerId' => $customerId,
+                    'businessId' => $businessId,
+                    'outletId' => $outletId,
+                    'tenantId' => $userId,
+                    'name' => $name,
+                    'customerName' => $name,
+                    'nameLower' => strtolower($name),
+                    'phone' => $phone,
+                    'email' => $email,
+                    'gstin' => $gstin,
+                    'address' => $address,
+                    'stateCode' => $stateCode,
+                    'creditLimitPaise' => $creditLimitPaise ? (int) $creditLimitPaise : null,
+                    'duePaise' => $duePaise,
+                    'advancePaise' => $advancePaise,
+                    'status' => 'ACTIVE',
+                    'createdAt' => $now,
+                    'updatedAt' => $now,
+                    'createdBy' => $userId,
+                    'updatedBy' => $userId,
+                ];
+
+                // 1. Insert customer record
+                DB::table('customers')->insert([
+                    'id' => $customerId,
+                    'document_path' => "customers/$customerId",
                     'business_id' => $businessId,
                     'outlet_id' => $outletId,
                     'status' => 'ACTIVE',
@@ -513,63 +527,85 @@ class CustomerController extends Controller
                     'created_at' => $nowDb,
                     'updated_at' => $nowDb,
                     'payload' => json_encode([
-                        '_documentId' => $balanceDocId,
-                        '_documentPath' => "customer_balances/$balanceDocId",
-                        'fields' => [
-                            'customerId' => $customerId,
-                            'businessId' => $businessId,
-                            'outletId' => $outletId,
-                            'tenantId' => $userId,
-                            'duePaise' => $duePaise,
-                            'advancePaise' => $advancePaise,
-                            'updatedAt' => $now,
-                        ],
-                    ]),
-                ]
-            );
-
-            // 3. If opening balance != 0, insert opening ledger entry
-            if ($openingBalance !== 0) {
-                $ledgerId = 'LED-'.strtoupper(Str::random(16));
-                $debitPaise = $openingBalance > 0 ? $openingBalance : 0;
-                $creditPaise = $openingBalance < 0 ? abs($openingBalance) : 0;
-
-                DB::table('customer_ledger_entries')->insert([
-                    'id' => $ledgerId,
-                    'document_path' => "customer_ledger_entries/$ledgerId",
-                    'business_id' => $businessId,
-                    'outlet_id' => $outletId,
-                    'status' => 'ACTIVE',
-                    'is_deleted' => 0,
-                    'created_at' => $nowDb,
-                    'updated_at' => $nowDb,
-                    'payload' => json_encode([
-                        '_documentId' => $ledgerId,
-                        '_documentPath' => "customer_ledger_entries/$ledgerId",
-                        'fields' => [
-                            'ledgerId' => $ledgerId,
-                            'customerId' => $customerId,
-                            'businessId' => $businessId,
-                            'outletId' => $outletId,
-                            'tenantId' => $userId,
-                            'description' => 'Opening Balance',
-                            'debitPaise' => $debitPaise,
-                            'creditPaise' => $creditPaise,
-                            'balancePaise' => $openingBalance,
-                            'immutable' => true,
-                            'createdAt' => $now,
-                            'updatedAt' => $now,
-                        ],
+                        '_documentId' => $customerId,
+                        '_documentPath' => "customers/$customerId",
+                        'fields' => $customerFields,
                     ]),
                 ]);
+
+                // 2. Insert initial balance record
+                $balanceDocId = "{$businessId}_{$outletId}_{$customerId}";
+                DB::table('customer_balances')->updateOrInsert(
+                    ['id' => $balanceDocId],
+                    [
+                        'document_path' => "customer_balances/$balanceDocId",
+                        'business_id' => $businessId,
+                        'outlet_id' => $outletId,
+                        'status' => 'ACTIVE',
+                        'is_deleted' => 0,
+                        'created_at' => $nowDb,
+                        'updated_at' => $nowDb,
+                        'payload' => json_encode([
+                            '_documentId' => $balanceDocId,
+                            '_documentPath' => "customer_balances/$balanceDocId",
+                            'fields' => [
+                                'customerId' => $customerId,
+                                'businessId' => $businessId,
+                                'outletId' => $outletId,
+                                'tenantId' => $userId,
+                                'duePaise' => $duePaise,
+                                'advancePaise' => $advancePaise,
+                                'updatedAt' => $now,
+                            ],
+                        ]),
+                    ]
+                );
+
+                // 3. If opening balance != 0, insert opening ledger entry
+                if ($openingBalance !== 0) {
+                    $ledgerId = 'LED-'.strtoupper(Str::random(16));
+                    $debitPaise = $openingBalance > 0 ? $openingBalance : 0;
+                    $creditPaise = $openingBalance < 0 ? abs($openingBalance) : 0;
+
+                    DB::table('customer_ledger_entries')->insert([
+                        'id' => $ledgerId,
+                        'document_path' => "customer_ledger_entries/$ledgerId",
+                        'business_id' => $businessId,
+                        'outlet_id' => $outletId,
+                        'status' => 'ACTIVE',
+                        'is_deleted' => 0,
+                        'created_at' => $nowDb,
+                        'updated_at' => $nowDb,
+                        'payload' => json_encode([
+                            '_documentId' => $ledgerId,
+                            '_documentPath' => "customer_ledger_entries/$ledgerId",
+                            'fields' => [
+                                'ledgerId' => $ledgerId,
+                                'customerId' => $customerId,
+                                'businessId' => $businessId,
+                                'outletId' => $outletId,
+                                'tenantId' => $userId,
+                                'description' => 'Opening Balance',
+                                'debitPaise' => $debitPaise,
+                                'creditPaise' => $creditPaise,
+                                'balancePaise' => $openingBalance,
+                                'immutable' => true,
+                                'createdAt' => $now,
+                                'updatedAt' => $now,
+                            ],
+                        ]),
+                    ]);
+                }
+
+                Log::info("Customer created: {$customerId} ('{$name}') for Business {$businessId}");
+
+                return [
+                    'resource_id' => $customerId,
+                    'data' => ['customer' => $customerFields],
+                    'message' => 'Customer created successfully.',
+                ];
             }
-        });
-
-        Log::info("Customer created: {$customerId} ('{$name}') for Business {$businessId}");
-
-        return ApiResponse::success([
-            'customer' => $customerFields,
-        ], 'Customer created successfully.', 201);
+        );
     }
 
     /**
@@ -963,6 +999,26 @@ class CustomerController extends Controller
                 'ledgerId' => $ledgerId,
             ];
         });
+
+        if ($businessId !== '') {
+            $custName = (string) ($cFields['name'] ?? $customerRow->name ?? 'Customer');
+            $amtRupees = number_format($amountPaise / 100, 2);
+            $staffName = $user ? ($user->name ?: $user->email) : 'Staff';
+            SendFcmNotificationJob::dispatch(
+                null,
+                null,
+                'Customer Khata Payment Received',
+                "Received INR {$amtRupees} ({$paymentMode}) from {$custName}, recorded by {$staffName}.",
+                [
+                    'target_screen' => 'customers',
+                    'type' => 'khata_payment_received',
+                    'customer_id' => (string) $id,
+                    'business_id' => $businessId,
+                    'amount_paise' => (string) $amountPaise,
+                ],
+                $businessId
+            );
+        }
 
         return ApiResponse::success($result, 'Payment recorded and ledger updated successfully.');
     }

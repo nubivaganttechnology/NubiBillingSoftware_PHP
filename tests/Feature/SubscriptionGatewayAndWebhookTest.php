@@ -2845,4 +2845,65 @@ class SubscriptionGatewayAndWebhookTest extends TestCase
         $this->assertSame(1, BusinessSubscription::where('business_id', 'BIZ-GW')->count());
         $this->assertSame(SubscriptionPayment::STATUS_VERIFIED, SubscriptionPayment::findOrFail($paymentId)->status);
     }
+
+    public function test_scheduled_reconcile_command_verifies_stale_initiated_payments_and_skips_fresh_ones(): void
+    {
+        $this->freshHttpFake([
+            'https://api.razorpay.com/v1/orders' => Http::sequence()
+                ->push(['id' => 'order_RZP_STALE_1', 'status' => 'created'], 200)
+                ->push(['id' => 'order_RZP_FRESH_2', 'status' => 'created'], 200),
+            'https://api.razorpay.com/v1/orders/order_RZP_STALE_1/payments' => Http::response([
+                'items' => [[
+                    'id' => 'pay_RZP_STALE_1',
+                    'order_id' => 'order_RZP_STALE_1',
+                    'status' => 'captured',
+                    'amount' => (int) $this->plan->price_paise,
+                    'currency' => (string) $this->plan->currency,
+                ]],
+            ], 200),
+        ]);
+
+        Sanctum::actingAs($this->owner);
+
+        $staleRes = $this->postJson('/api/v1/subscriptions/purchases', [
+            'business_id' => 'BIZ-GW',
+            'plan_id' => $this->plan->id,
+            'idempotency_key' => 'idem-rzp-stale-cron-1',
+        ])->assertStatus(201);
+        $stalePaymentId = (string) $staleRes->json('data.payment.id');
+
+        $freshRes = $this->postJson('/api/v1/subscriptions/purchases', [
+            'business_id' => 'BIZ-GW',
+            'plan_id' => $this->plan->id,
+            'idempotency_key' => 'idem-rzp-fresh-cron-2',
+        ])->assertStatus(201);
+        $freshPaymentId = (string) $freshRes->json('data.payment.id');
+
+        // Backdate only the first payment beyond --min-age=60s; leave second as newly initiated.
+        $stalePayment = SubscriptionPayment::findOrFail($stalePaymentId);
+        $stalePayment->created_at = now('UTC')->subMinutes(3);
+        $stalePayment->save();
+
+        $this->artisan('subscriptions:reconcile-pending-payments', [
+            '--min-age' => 60,
+            '--limit' => 20,
+        ])
+            ->expectsOutputToContain('scanned=1, verified=1, failed=0, pending=0, errors=0')
+            ->assertExitCode(0);
+
+        $this->assertSame(
+            SubscriptionPayment::STATUS_VERIFIED,
+            SubscriptionPayment::findOrFail($stalePaymentId)->status
+        );
+        $this->assertSame(
+            SubscriptionPayment::STATUS_INITIATED,
+            SubscriptionPayment::findOrFail($freshPaymentId)->status
+        );
+        $this->assertSame(
+            1,
+            BusinessSubscription::where('business_id', 'BIZ-GW')
+                ->where('status', BusinessSubscription::STATUS_ACTIVE)
+                ->count()
+        );
+    }
 }

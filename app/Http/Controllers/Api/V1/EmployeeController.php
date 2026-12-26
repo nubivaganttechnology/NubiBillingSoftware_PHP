@@ -4,9 +4,12 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Jobs\SendFcmNotificationJob;
 use App\Models\User;
 use App\Services\EmployeePermissionService;
+use App\Services\PasswordSecurityService;
 use App\Services\Subscription\SubscriptionLimitEnforcer;
+use App\Services\Subscription\SubscriptionUpgradeAdvisorService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -15,6 +18,14 @@ use Illuminate\Support\Str;
 
 class EmployeeController extends Controller
 {
+    public function __construct(
+        private readonly ?PasswordSecurityService $passwordSecurity = null,
+    ) {}
+
+    private function passwordSecurity(): PasswordSecurityService
+    {
+        return $this->passwordSecurity ?? app(PasswordSecurityService::class);
+    }
     private function decodeFields(array $fields): array
     {
         if (class_exists(SyncController::class)) {
@@ -283,8 +294,11 @@ class EmployeeController extends Controller
             'employeeCode' => 'nullable|string|max:50',
             'joiningDate' => 'nullable|string',
             'loginEnabled' => 'nullable|boolean',
-            'password' => 'required_if:loginEnabled,true|string|min:6|max:255',
+            'password' => ['required_if:loginEnabled,true', 'nullable', 'string', 'min:8', 'max:255', 'regex:/[A-Za-z]/', 'regex:/[0-9]/'],
             'status' => 'nullable|string|in:active,inactive,ACTIVE,INACTIVE',
+        ], [
+            'password.min' => 'Password must be at least 8 characters.',
+            'password.regex' => 'Password must contain both letters and numbers.',
         ]);
 
         $ownerUid = $isStaffCreator
@@ -430,7 +444,7 @@ class EmployeeController extends Controller
                 $staffUser->name = $name;
                 $staffUser->email = $email;
                 $staffUser->phone = $mobile;
-                $staffUser->password = $validated['password'];
+                $staffUser->password = $this->passwordSecurity()->hash((string) $validated['password']);
                 $staffUser->role = 'STAFF';
                 $staffUser->status = $status === 'active' ? 'ACTIVE' : 'INACTIVE';
                 $staffUser->email_verified_at = now();
@@ -461,6 +475,35 @@ class EmployeeController extends Controller
             ]);
         });
 
+        $primaryBusinessId = (string) ($businessIds[0] ?? '');
+        if ($primaryBusinessId !== '') {
+            if ($loginEnabled) {
+                SendFcmNotificationJob::dispatch(
+                    null,
+                    null,
+                    'New Staff Login Created',
+                    "Login access was created for {$name} ({$email}) by {$user->name}.",
+                    [
+                        'target_screen' => 'staff',
+                        'category' => 'SECURITY',
+                        'type' => 'staff_account_created',
+                        'employee_id' => $employeeId,
+                        'business_id' => $primaryBusinessId,
+                    ],
+                    $primaryBusinessId
+                );
+            }
+
+            try {
+                app(SubscriptionUpgradeAdvisorService::class)->evaluateAndNotify(
+                    $primaryBusinessId,
+                    ['max_staff_users']
+                );
+            } catch (\Throwable) {
+                // Non-critical usage advisory.
+            }
+        }
+
         return ApiResponse::success($fields, "Employee '{$name}' created successfully.", 201);
     }
 
@@ -488,7 +531,10 @@ class EmployeeController extends Controller
             'outletIds.*' => 'string',
             'employeeCode' => 'nullable|string|max:50',
             'status' => 'nullable|string|in:active,inactive,ACTIVE,INACTIVE',
-            'password' => 'nullable|string|min:6|max:255',
+            'password' => ['nullable', 'string', 'min:8', 'max:255', 'regex:/[A-Za-z]/', 'regex:/[0-9]/'],
+        ], [
+            'password.min' => 'Password must be at least 8 characters.',
+            'password.regex' => 'Password must contain both letters and numbers.',
         ]);
 
         $row = DB::table('employees')->where('id', $id)->where('is_deleted', 0)->first();
@@ -623,7 +669,7 @@ class EmployeeController extends Controller
             $staffUser->name = (string) ($fields['name'] ?? '');
             $staffUser->email = strtolower((string) ($fields['email'] ?? ''));
             $staffUser->phone = (string) ($fields['mobile'] ?? $fields['phone'] ?? '');
-            $staffUser->password = $validated['password'];
+            $staffUser->password = $this->passwordSecurity()->hash((string) $validated['password']);
             $staffUser->role = 'STAFF';
             $staffUser->status = ($fields['status'] ?? 'active') === 'active' ? 'ACTIVE' : 'INACTIVE';
             $staffUser->email_verified_at ??= now();

@@ -4,10 +4,12 @@ namespace App\Services\Subscription\Gateway;
 
 use App\Exceptions\SubscriptionException;
 use App\Models\GatewayWebhookEvent as GatewayWebhookEventRecord;
+use App\Models\PaymentGatewayConfig;
 use App\Models\SubscriptionAuditLog;
 use App\Models\SubscriptionPayment;
 use App\Models\SubscriptionPaymentAttempt;
 use App\Services\Subscription\SubscriptionLedgerService;
+use App\Services\Subscription\SubscriptionNotificationService;
 use App\Services\Subscription\SubscriptionPurchaseService;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\QueryException;
@@ -287,6 +289,88 @@ class SubscriptionGatewayOrchestrator
         $statusResult = $adapter->fetchTransactionStatus($payment, $latestAttempt);
 
         return $this->applyStatusResult($payment, $latestAttempt, $statusResult, $actorType, $actorId, $atUtc);
+    }
+
+    /**
+     * Reconcile stale INITIATED online payments against their payment gateways.
+     *
+     * Recovers payments where customer UPI/card capture completed on the gateway
+     * while the client disconnected or a gateway webhook delivery was delayed/missed.
+     *
+     * @return array{scanned: int, verified: int, failed: int, pending: int, errors: int}
+     */
+    public function reconcilePendingPayments(
+        int $olderThanSeconds = 60,
+        int $limit = 50,
+        ?CarbonImmutable $atUtc = null,
+    ): array {
+        $nowUtc = ($atUtc ?? CarbonImmutable::now('UTC'))->utc();
+        $cutoffUtc = $nowUtc->subSeconds(max(0, $olderThanSeconds));
+
+        $payments = SubscriptionPayment::query()
+            ->where('status', SubscriptionPayment::STATUS_INITIATED)
+            ->whereIn('gateway_provider', [
+                PaymentGatewayConfig::PROVIDER_RAZORPAY,
+                PaymentGatewayConfig::PROVIDER_PAYTM,
+            ])
+            ->where('created_at', '<=', $cutoffUtc)
+            ->whereHas('attempts', function ($query): void {
+                $query->whereNotNull('external_order_id')
+                    ->where('external_order_id', '!=', '');
+            })
+            ->orderBy('created_at')
+            ->limit(max(1, $limit))
+            ->get();
+
+        $scanned = 0;
+        $verified = 0;
+        $failed = 0;
+        $pending = 0;
+        $errors = 0;
+
+        foreach ($payments as $payment) {
+            $scanned++;
+            try {
+                $result = $this->reconcilePayment(
+                    businessId: (string) $payment->business_id,
+                    paymentId: (string) $payment->id,
+                    actorType: SubscriptionAuditLog::ACTOR_SYSTEM,
+                    actorId: 'CRON_RECONCILE',
+                    atUtc: $atUtc,
+                );
+
+                $status = strtoupper((string) ($result['status'] ?? ''));
+                $didReconcile = (bool) ($result['reconciled'] ?? false);
+
+                if ($status === SubscriptionPayment::STATUS_VERIFIED && $didReconcile) {
+                    $verified++;
+                    if (isset($result['subscription']) && $result['subscription'] !== null) {
+                        try {
+                            app(SubscriptionNotificationService::class)->notifySubscriptionActivated(
+                                $result['subscription'],
+                                'Online payment reconciled'
+                            );
+                        } catch (Throwable) {
+                            // Non-critical notification failure must never abort reconciliation.
+                        }
+                    }
+                } elseif ($status === SubscriptionPayment::STATUS_FAILED && $didReconcile) {
+                    $failed++;
+                } else {
+                    $pending++;
+                }
+            } catch (Throwable) {
+                $errors++;
+            }
+        }
+
+        return [
+            'scanned' => $scanned,
+            'verified' => $verified,
+            'failed' => $failed,
+            'pending' => $pending,
+            'errors' => $errors,
+        ];
     }
 
     /**

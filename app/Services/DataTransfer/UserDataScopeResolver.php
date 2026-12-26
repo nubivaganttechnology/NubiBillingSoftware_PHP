@@ -15,6 +15,9 @@ class UserDataScopeResolver
         'password_reset_tokens',
         'email_otps',
         'sessions',
+        'license_signing_keys',
+        'payment_gateway_configs',
+        'gateway_webhook_events',
     ];
 
     public const SYSTEM_TABLES = [
@@ -59,8 +62,12 @@ class UserDataScopeResolver
     ];
 
     public const REDACTED_COLUMNS = [
-        'users' => ['password', 'remember_token'],
+        'users' => ['password', 'remember_token', 'two_factor_secret', 'two_factor_recovery_codes'],
         'user_documents' => ['number_encrypted'],
+        'business_license_tokens' => ['signature', 'token_payload', 'license_token'],
+        'subscription_payments' => ['gateway_signature', 'raw_payload'],
+        'license_signing_keys' => ['private_key', 'private_key_encrypted', 'signing_key'],
+        'payment_gateway_configs' => ['key_secret', 'secret_key', 'webhook_secret', 'merchant_key', 'credentials_encrypted'],
     ];
 
     /**

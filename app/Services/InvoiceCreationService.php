@@ -59,7 +59,10 @@ class InvoiceCreationService
         string $taxStructure = 'INTRA_STATE',
         int $billDiscountPaise = 0,
         float $billDiscountPercent = 0.0,
-        ?string $outletId = null
+        ?string $outletId = null,
+        int $additionalChargePaise = 0,
+        ?string $additionalChargeReason = null,
+        int $additionalChargeGstRateBps = 1800
     ): array {
         if ($billDiscountPaise > 0 || $billDiscountPercent > 0) {
             $totalGrossForDistribution = 0;
@@ -100,6 +103,9 @@ class InvoiceCreationService
         $discountTotal = 0;
         $taxableTotal = 0;
         $taxTotal = 0;
+        $cgstTotal = 0;
+        $sgstTotal = 0;
+        $igstTotal = 0;
         $isNonGst = strtoupper($taxMode) === 'NO_TAX' || strtoupper($taxMode) === 'NON_GST';
         $stockSvc = new InventoryStockService($this->unitService);
 
@@ -297,6 +303,9 @@ class InvoiceCreationService
             $discountTotal += $discount;
             $taxableTotal += $taxable;
             $taxTotal += $tax;
+            $cgstTotal += $cgst;
+            $sgstTotal += $sgst;
+            $igstTotal += $igst;
 
             $mergedAttrs = array_merge(
                 is_array($pFields['attributeValues'] ?? null) ? $pFields['attributeValues'] : [],
@@ -361,12 +370,39 @@ class InvoiceCreationService
             ];
         }
 
+        $chargePaise = max(0, $additionalChargePaise);
+        $trimmedReason = $additionalChargeReason !== null ? trim($additionalChargeReason) : '';
+        $chargeReason = ($chargePaise > 0 && $trimmedReason !== '') ? $trimmedReason : null;
+        $effectiveChargeGstBps = ($chargePaise > 0 && ! $isNonGst)
+            ? max(0, min(10000, $additionalChargeGstRateBps))
+            : 0;
+        $chargeTax = ($chargePaise > 0 && $effectiveChargeGstBps > 0)
+            ? (int) round(($chargePaise * $effectiveChargeGstBps) / 10000)
+            : 0;
+        $isInterStateCharge = strtoupper($taxStructure) === 'INTER_STATE';
+        $chargeCgst = $isInterStateCharge ? 0 : (int) ($chargeTax / 2);
+        $chargeSgst = $isInterStateCharge ? 0 : ($chargeTax - $chargeCgst);
+        $chargeIgst = $isInterStateCharge ? $chargeTax : 0;
+
+        $taxableTotal += $chargePaise;
+        $taxTotal += $chargeTax;
+        $cgstTotal += $chargeCgst;
+        $sgstTotal += $chargeSgst;
+        $igstTotal += $chargeIgst;
+
         return [
             'lines' => $calculatedLines,
             'grossTotal' => $grossTotal,
             'discountTotal' => $discountTotal,
             'taxableTotal' => $taxableTotal,
             'taxTotal' => $taxTotal,
+            'cgstTotal' => $cgstTotal,
+            'sgstTotal' => $sgstTotal,
+            'igstTotal' => $igstTotal,
+            'additionalChargePaise' => $chargePaise,
+            'additionalChargeReason' => $chargeReason,
+            'additionalChargeGstRateBps' => $effectiveChargeGstBps,
+            'additionalChargeTaxPaise' => $chargeTax,
             'grandTotal' => $taxableTotal + $taxTotal,
         ];
     }
@@ -531,6 +567,25 @@ class InvoiceCreationService
      *   invoice?: array<string, mixed>
      * }
      */
+    private function resolveAllowNegativeStockSetting(string $businessId): bool
+    {
+        $row = DB::table('businesses')->where('id', $businessId)->first();
+        if (! $row) {
+            return false;
+        }
+        $payload = json_decode($row->payload ?? '{}', true) ?: [];
+        $fields = is_array($payload['fields'] ?? null) ? $payload['fields'] : [];
+        $settings = is_array($fields['settings'] ?? null) ? $fields['settings'] : [];
+        if (array_key_exists('allowNegativeStock', $settings)) {
+            return (bool) $settings['allowNegativeStock'];
+        }
+        if (array_key_exists('allowNegativeStock', $fields)) {
+            return (bool) $fields['allowNegativeStock'];
+        }
+
+        return false;
+    }
+
     public function finalizeInvoice(array $params): array
     {
         $requestId = $params['request_id'] ?? null;
@@ -580,6 +635,21 @@ class InvoiceCreationService
             ]);
         }
 
+        $additionalChargePaise = max(0, (int) ($params['additional_charge_paise'] ?? 0));
+        $rawChargeReason = isset($params['additional_charge_reason'])
+            ? trim((string) $params['additional_charge_reason'])
+            : '';
+        if ($additionalChargePaise > 0 && $rawChargeReason === '') {
+            throw ValidationException::withMessages([
+                'additional_charge_reason' => 'A reason is required when additional charge is greater than 0.',
+            ]);
+        }
+        $additionalChargeReason = $additionalChargePaise > 0 ? $rawChargeReason : null;
+        $additionalChargeGstRateBps = array_key_exists('additional_charge_gst_rate_bps', $params)
+            && $params['additional_charge_gst_rate_bps'] !== null
+            ? (int) $params['additional_charge_gst_rate_bps']
+            : 1800;
+
         $calc = $this->calculateLinesAndTotals(
             $businessId,
             $invoiceId,
@@ -588,7 +658,10 @@ class InvoiceCreationService
             $taxStructure,
             (int) ($params['bill_discount_paise'] ?? $params['discount_paise'] ?? 0),
             (float) ($params['bill_discount_percent'] ?? $params['discount_percent'] ?? 0.0),
-            $outletId
+            $outletId,
+            $additionalChargePaise,
+            $additionalChargeReason,
+            $additionalChargeGstRateBps
         );
 
         $calculatedLines = $calc['lines'];
@@ -596,7 +669,23 @@ class InvoiceCreationService
         $discountTotal = $calc['discountTotal'];
         $taxableTotal = $calc['taxableTotal'];
         $taxTotal = $calc['taxTotal'];
-        $grandTotal = $calc['grandTotal'];
+        $cgstTotal = (int) ($calc['cgstTotal'] ?? 0);
+        $sgstTotal = (int) ($calc['sgstTotal'] ?? 0);
+        $igstTotal = (int) ($calc['igstTotal'] ?? 0);
+        $beforeRoundTotal = $calc['grandTotal'];
+        $roundOffEnabled = (bool) ($params['round_off_enabled'] ?? false);
+        $grandTotal = $roundOffEnabled
+            ? (int) (floor(($beforeRoundTotal + 50) / 100) * 100)
+            : $beforeRoundTotal;
+        $roundOffPaise = $grandTotal - $beforeRoundTotal;
+        $storedAdditionalChargePaise = (int) $calc['additionalChargePaise'];
+        $storedAdditionalChargeReason = $calc['additionalChargeReason'];
+        $storedAdditionalChargeGstRateBps = (int) $calc['additionalChargeGstRateBps'];
+        $storedAdditionalChargeTaxPaise = (int) $calc['additionalChargeTaxPaise'];
+        $allowNegativeStock = array_key_exists('allow_negative_stock', $params)
+            && $params['allow_negative_stock'] !== null
+            ? (bool) $params['allow_negative_stock']
+            : $this->resolveAllowNegativeStockSetting($businessId);
 
         $totalPaidOnBill = $cashPaise + $upiPaise + $advancePaise;
         if (($params['enforce_payment_allocation'] ?? false) && ($totalPaidOnBill + $duePaise) < $grandTotal) {
@@ -630,12 +719,20 @@ class InvoiceCreationService
             $discountTotal,
             $taxableTotal,
             $taxTotal,
+            $cgstTotal,
+            $sgstTotal,
+            $igstTotal,
+            $roundOffPaise,
+            $storedAdditionalChargePaise,
+            $storedAdditionalChargeReason,
+            $storedAdditionalChargeGstRateBps,
+            $storedAdditionalChargeTaxPaise,
             $grandTotal,
             $status,
             $calculatedLines,
             $quotationId,
             $quotationNumber,
-            $taxStructure,
+            $allowNegativeStock,
             $nowStr,
             $dbNow,
             $userId
@@ -655,11 +752,6 @@ class InvoiceCreationService
             $logoSnapshot = BusinessController::resolveActiveLogoSnapshot($businessId);
             $signatureSnapshot = BusinessController::resolveActiveSignatureSnapshot($businessId);
 
-            $isInterState = strtoupper($taxStructure) === 'INTER_STATE';
-            $cgstTotal = $isInterState ? 0 : (int) ($taxTotal / 2);
-            $sgstTotal = $isInterState ? 0 : ($taxTotal - $cgstTotal);
-            $igstTotal = $isInterState ? $taxTotal : 0;
-
             $invoiceFields = array_merge([
                 'invoiceId' => $invoiceId,
                 'invoiceNumber' => $invoiceNumber,
@@ -674,10 +766,15 @@ class InvoiceCreationService
                 'discount' => $discountTotal,
                 'discountAmount' => $discountTotal,
                 'taxableAmount' => $taxableTotal,
+                'additionalChargePaise' => $storedAdditionalChargePaise,
+                'additionalChargeReason' => $storedAdditionalChargeReason,
+                'additionalChargeGstRateBps' => $storedAdditionalChargeGstRateBps,
+                'additionalChargeTaxPaise' => $storedAdditionalChargeTaxPaise,
                 'gstAmount' => $taxTotal,
                 'cgstPaise' => $cgstTotal,
                 'sgstPaise' => $sgstTotal,
                 'igstPaise' => $igstTotal,
+                'roundOffPaise' => $roundOffPaise,
                 'totalAmount' => $grandTotal,
                 'grandTotal' => $grandTotal,
                 'dueAmount' => $duePaise,
@@ -1022,10 +1119,10 @@ class InvoiceCreationService
                     $currStockMilli = $target['totalMilli'];
 
                     $milliQty = $this->unitService->toMilliUnits($qtyBase);
-                    if ($currStockMilli < $milliQty) {
+                    if (! $allowNegativeStock && $currStockMilli < $milliQty) {
                         $availUnits = $this->unitService->fromMilliUnits($currStockMilli);
                         throw ValidationException::withMessages([
-                            'lines' => "Insufficient stock for '{$line['name']}'. Available: {$availUnits} {$baseUnitSymbol}, Requested: {$qtyBase} {$baseUnitSymbol}.",
+                            'lines' => "Stock is not available (insufficient stock) for '{$line['name']}'. Requested: {$qtyBase} {$baseUnitSymbol}, Available: {$availUnits} {$baseUnitSymbol}.",
                         ]);
                     }
 
@@ -1184,6 +1281,26 @@ class InvoiceCreationService
                     throw ValidationException::withMessages([
                         'lines' => "No available stock for '{$line['name']}' in the selected godown.",
                     ]);
+                } elseif (! $allowNegativeStock && ($line['trackStock'] ?? false) === true) {
+                    $explicitProductTracked = (($meta['fields']['trackStock'] ?? null) === true);
+                    $explicitVariantTracked = false;
+                    if (! $explicitProductTracked && $cleanVId !== '' && ! $parsedVar['isUnifiedPrefix']) {
+                        $vTrackRow = DB::table('product_variants')
+                            ->where('id', $cleanVId)
+                            ->where('is_deleted', 0)
+                            ->first();
+                        if ($vTrackRow) {
+                            $vTrackPayload = json_decode($vTrackRow->payload ?? '{}', true) ?: [];
+                            $vTrackFields = $vTrackPayload['fields'] ?? [];
+                            $explicitVariantTracked = (($vTrackFields['trackStock'] ?? null) === true);
+                        }
+                    }
+                    $productCurrentStock = (float) ($meta['fields']['currentStock'] ?? 0);
+                    if (($explicitProductTracked || $explicitVariantTracked) && $productCurrentStock <= 0) {
+                        throw ValidationException::withMessages([
+                            'lines' => "Stock is not available for '{$line['name']}'. Requested: {$qtyBase} {$baseUnitSymbol}, Available: 0 {$baseUnitSymbol}.",
+                        ]);
+                    }
                 }
             }
 

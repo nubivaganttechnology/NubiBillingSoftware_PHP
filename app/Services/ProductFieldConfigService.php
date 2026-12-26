@@ -52,6 +52,7 @@ class ProductFieldConfigService
 
     public function __construct(
         private readonly MasterDataAuditService $auditService,
+        private readonly ?MasterDataDependencyService $dependencyService = null,
     ) {}
 
     /**
@@ -66,20 +67,37 @@ class ProductFieldConfigService
                 'definitions' => [],
                 'config_version' => 0,
                 'supported_field_types' => ProductFieldDefinition::SUPPORTED_TYPES,
+                'supported_entity_types' => ProductFieldDefinition::SUPPORTED_ENTITY_TYPES,
                 'pilot_category_id' => self::PILOT_CATEGORY_ELECTRONICS,
             ];
         }
 
-        $entityType = strtoupper(trim((string) ($filters['entity_type'] ?? ProductFieldDefinition::ENTITY_PRODUCT)));
+        $rawEntity = strtoupper(trim((string) ($filters['entity_type'] ?? ProductFieldDefinition::ENTITY_PRODUCT)));
+        $entityType = $rawEntity === 'ALL'
+            ? 'ALL'
+            : $this->normalizeEntityType($rawEntity === '' ? ProductFieldDefinition::ENTITY_PRODUCT : $rawEntity);
         $categoryId = isset($filters['category_id']) ? trim((string) $filters['category_id']) : '';
+        $rawSubcategory = isset($filters['subcategory_id']) ? trim((string) $filters['subcategory_id']) : '';
         $businessId = isset($filters['business_id']) ? trim((string) $filters['business_id']) : '';
         $includeGlobal = array_key_exists('include_global', $filters) ? (bool) $filters['include_global'] : true;
+        $hasSubcatColumn = Schema::hasColumn('product_field_definitions', 'subcategory_scope_key');
 
-        $query = ProductFieldDefinition::query()
-            ->where('entity_type', $entityType);
+        $query = ProductFieldDefinition::query();
+        if ($entityType !== 'ALL') {
+            $query->where('entity_type', $entityType);
+        }
 
         if ($categoryId !== '' && strtoupper($categoryId) !== 'ALL') {
             $query->where('category_id', $categoryId);
+        }
+
+        $resolvedSubcatForVersion = null;
+        if ($hasSubcatColumn && $rawSubcategory !== '' && strtoupper($rawSubcategory) !== 'ALL') {
+            $subScopeFilter = in_array(strtoupper($rawSubcategory), ['NONE', 'CATEGORY_ONLY', ProductFieldDefinition::CATEGORY_SCOPE_KEY], true)
+                ? ProductFieldDefinition::CATEGORY_SCOPE_KEY
+                : $rawSubcategory;
+            $query->where('subcategory_scope_key', $subScopeFilter);
+            $resolvedSubcatForVersion = $subScopeFilter === ProductFieldDefinition::CATEGORY_SCOPE_KEY ? null : $subScopeFilter;
         }
 
         if ($businessId !== '') {
@@ -98,33 +116,49 @@ class ProductFieldConfigService
             $query->where('is_enabled', filter_var($filters['is_enabled'], FILTER_VALIDATE_BOOLEAN));
         }
 
+        $query
+            ->orderBy('entity_type')
+            ->orderBy('category_id');
+        if ($hasSubcatColumn) {
+            $query->orderBy('subcategory_scope_key');
+        }
         $rows = $query
-            ->orderBy('category_id')
             ->orderBy('display_order')
             ->orderBy('field_key')
             ->get();
 
         $configVersion = ($categoryId !== '' && strtoupper($categoryId) !== 'ALL')
-            ? $this->getEffectiveConfigVersion($businessId !== '' ? $businessId : null, $entityType, $categoryId)
-            : $this->getAggregateConfigVersion($entityType);
+            ? $this->getEffectiveConfigVersion(
+                $businessId !== '' ? $businessId : null,
+                $entityType === 'ALL' ? ProductFieldDefinition::ENTITY_PRODUCT : $entityType,
+                $categoryId,
+                $resolvedSubcatForVersion
+            )
+            : $this->getAggregateConfigVersion($entityType === 'ALL' ? null : $entityType);
 
         return [
             'definitions' => $rows->map(fn (ProductFieldDefinition $def): array => $def->toApiArray())->values()->all(),
             'config_version' => $configVersion,
             'supported_field_types' => ProductFieldDefinition::SUPPORTED_TYPES,
+            'supported_entity_types' => ProductFieldDefinition::SUPPORTED_ENTITY_TYPES,
             'pilot_category_id' => self::PILOT_CATEGORY_ELECTRONICS,
         ];
     }
 
     /**
-     * Resolve effective definitions for a specific business & category.
+     * Resolve effective definitions for a specific business, entity type, category, and optional subcategory.
      * Strict tenant isolation: only global definitions or definitions owned by $businessId are eligible.
-     * Business-specific definitions take precedence when sharing the same field_key as a global definition.
+     * Specificity precedence (lowest -> highest):
+     *   1. GLOBAL category
+     *   2. BUSINESS category
+     *   3. GLOBAL subcategory
+     *   4. BUSINESS subcategory
      *
      * @return array{
      *     business_id: string,
      *     entity_type: string,
      *     category_id: string,
+     *     subcategory_id: ?string,
      *     config_version: int,
      *     fields: list<array<string, mixed>>,
      *     disabled_keys: list<string>,
@@ -135,38 +169,65 @@ class ProductFieldConfigService
         string $categoryId,
         bool $includeDisabled = false,
         string $entityType = ProductFieldDefinition::ENTITY_PRODUCT,
+        ?string $subcategoryId = null,
     ): array {
         $normalizedBusiness = trim($businessId);
         $normalizedCategory = trim($categoryId);
-        $normalizedEntity = strtoupper(trim($entityType));
+        $normalizedSubcategory = ($subcategoryId !== null && trim($subcategoryId) !== '')
+            ? trim($subcategoryId)
+            : null;
+        $normalizedEntity = $this->normalizeEntityType(
+            trim($entityType) === '' ? ProductFieldDefinition::ENTITY_PRODUCT : $entityType
+        );
+
+        if ($normalizedCategory !== '' && $normalizedSubcategory !== null) {
+            $this->assertSubcategoryMatchesCategoryIfPresent($normalizedSubcategory, $normalizedCategory);
+        }
 
         if (! Schema::hasTable('product_field_definitions') || $normalizedBusiness === '' || $normalizedCategory === '') {
             return [
                 'business_id' => $normalizedBusiness,
                 'entity_type' => $normalizedEntity,
                 'category_id' => $normalizedCategory,
+                'subcategory_id' => $normalizedSubcategory,
                 'config_version' => 0,
                 'fields' => [],
                 'disabled_keys' => [],
             ];
         }
 
-        $rows = ProductFieldDefinition::query()
+        $hasSubcatColumn = Schema::hasColumn('product_field_definitions', 'subcategory_scope_key');
+        $query = ProductFieldDefinition::query()
             ->where('entity_type', $normalizedEntity)
             ->where('category_id', $normalizedCategory)
             ->where(function ($q) use ($normalizedBusiness): void {
                 $q->whereNull('business_id')->orWhere('business_id', $normalizedBusiness);
-            })
+            });
+
+        if ($hasSubcatColumn) {
+            $subScopes = [ProductFieldDefinition::CATEGORY_SCOPE_KEY];
+            if ($normalizedSubcategory !== null) {
+                $subScopes[] = $normalizedSubcategory;
+            }
+            $query->whereIn('subcategory_scope_key', $subScopes);
+        }
+
+        $rows = $query
             ->orderBy('display_order')
             ->orderBy('id')
             ->get();
 
         $resolvedByKey = [];
+        $rankByKey = [];
         foreach ($rows as $row) {
             $key = (string) $row->field_key;
             $isBusinessScoped = $row->business_id !== null && $row->business_id !== '';
-            if (! isset($resolvedByKey[$key]) || $isBusinessScoped) {
+            $isSubcatScoped = $hasSubcatColumn && $row->subcategory_id !== null && trim((string) $row->subcategory_id) !== '';
+            $rank = ($isSubcatScoped ? 2 : 0) + ($isBusinessScoped ? 1 : 0);
+
+            if (! isset($resolvedByKey[$key]) || $rank >= $rankByKey[$key]) {
                 $resolvedByKey[$key] = $row;
+                $rankByKey[$key] = $rank;
             }
         }
 
@@ -193,7 +254,13 @@ class ProductFieldConfigService
             'business_id' => $normalizedBusiness,
             'entity_type' => $normalizedEntity,
             'category_id' => $normalizedCategory,
-            'config_version' => $this->getEffectiveConfigVersion($normalizedBusiness, $normalizedEntity, $normalizedCategory),
+            'subcategory_id' => $normalizedSubcategory,
+            'config_version' => $this->getEffectiveConfigVersion(
+                $normalizedBusiness,
+                $normalizedEntity,
+                $normalizedCategory,
+                $normalizedSubcategory
+            ),
             'fields' => $fields,
             'disabled_keys' => $disabledKeys,
         ];
@@ -208,6 +275,8 @@ class ProductFieldConfigService
     {
         $entityType = $this->normalizeEntityType($input['entity_type'] ?? ProductFieldDefinition::ENTITY_PRODUCT);
         $categoryId = $this->assertValidCategoryId((string) ($input['category_id'] ?? ''));
+        $subcategoryId = $this->normalizeAndValidateSubcategoryId($input['subcategory_id'] ?? null, $categoryId);
+        $subcategoryScopeKey = ProductFieldDefinition::subcategoryScopeKeyFor($subcategoryId);
         $businessId = $this->normalizeAndValidateBusinessId($input['business_id'] ?? null);
         $scopeKey = ProductFieldDefinition::scopeKeyFor($businessId);
         $fieldKey = $this->normalizeFieldKey((string) ($input['field_key'] ?? ''));
@@ -224,6 +293,8 @@ class ProductFieldConfigService
             $scopeKey,
             $entityType,
             $categoryId,
+            $subcategoryId,
+            $subcategoryScopeKey,
             $fieldKey,
             $fieldLabel,
             $fieldType,
@@ -234,20 +305,23 @@ class ProductFieldConfigService
             $displayOrder,
             $actorId
         ): ProductFieldDefinition {
-            $duplicate = ProductFieldDefinition::query()
+            $duplicateQuery = ProductFieldDefinition::query()
                 ->where('scope_key', $scopeKey)
                 ->where('entity_type', $entityType)
                 ->where('category_id', $categoryId)
-                ->where('field_key', $fieldKey)
-                ->exists();
+                ->where('field_key', $fieldKey);
+            if (Schema::hasColumn('product_field_definitions', 'subcategory_scope_key')) {
+                $duplicateQuery->where('subcategory_scope_key', $subcategoryScopeKey);
+            }
+            $duplicate = $duplicateQuery->exists();
 
             if ($duplicate) {
                 throw ValidationException::withMessages([
-                    'field_key' => ["Field key '{$fieldKey}' already exists for this category and scope."],
+                    'field_key' => ["Field key '{$fieldKey}' already exists for this category, subcategory, entity type, and scope."],
                 ]);
             }
 
-            $def = ProductFieldDefinition::query()->create([
+            $createPayload = [
                 'id' => 'PFD_'.Str::upper(Str::random(16)),
                 'business_id' => $businessId,
                 'scope_key' => $scopeKey,
@@ -264,9 +338,17 @@ class ProductFieldConfigService
                 'definition_version' => 1,
                 'created_by' => $actorId,
                 'updated_by' => $actorId,
-            ]);
+            ];
+            if (Schema::hasColumn('product_field_definitions', 'subcategory_id')) {
+                $createPayload['subcategory_id'] = $subcategoryId;
+            }
+            if (Schema::hasColumn('product_field_definitions', 'subcategory_scope_key')) {
+                $createPayload['subcategory_scope_key'] = $subcategoryScopeKey;
+            }
 
-            $this->bumpConfigVersionLocked($scopeKey, $entityType, $categoryId);
+            $def = ProductFieldDefinition::query()->create($createPayload);
+
+            $this->bumpConfigVersionLocked($scopeKey, $entityType, $categoryId, $subcategoryId);
             $this->auditService->log(
                 'product_field_definitions',
                 (string) $def->id,
@@ -317,6 +399,20 @@ class ProductFieldConfigService
                 }
             }
 
+            if (array_key_exists('subcategory_id', $input)) {
+                $requestedSub = $input['subcategory_id'] !== null && trim((string) $input['subcategory_id']) !== ''
+                    ? trim((string) $input['subcategory_id'])
+                    : null;
+                $currentSub = $def->subcategory_id !== null && trim((string) $def->subcategory_id) !== ''
+                    ? trim((string) $def->subcategory_id)
+                    : null;
+                if ($requestedSub !== $currentSub) {
+                    throw ValidationException::withMessages([
+                        'subcategory_id' => ['subcategory_id cannot be changed after creation.'],
+                    ]);
+                }
+            }
+
             $fieldType = array_key_exists('field_type', $input)
                 ? $this->normalizeFieldType((string) $input['field_type'])
                 : (string) $def->field_type;
@@ -349,7 +445,12 @@ class ProductFieldConfigService
             $def->updated_by = $actorId;
             $def->save();
 
-            $this->bumpConfigVersionLocked((string) $def->scope_key, (string) $def->entity_type, (string) $def->category_id);
+            $this->bumpConfigVersionLocked(
+                (string) $def->scope_key,
+                (string) $def->entity_type,
+                (string) $def->category_id,
+                $def->subcategory_id
+            );
             $fresh = $def->fresh();
             $this->auditService->log(
                 'product_field_definitions',
@@ -368,11 +469,115 @@ class ProductFieldConfigService
      */
     public function toggleDefinition(string $id, bool $isEnabled, ?string $actorId = null): ProductFieldDefinition
     {
-        return $this->updateDefinition($id, ['is_enabled' => $isEnabled], $actorId);
+        return DB::transaction(function () use ($id, $isEnabled, $actorId): ProductFieldDefinition {
+            /** @var ProductFieldDefinition $def */
+            $def = ProductFieldDefinition::query()->where('id', $id)->lockForUpdate()->firstOrFail();
+            $previous = $def->toApiArray();
+
+            $def->is_enabled = $isEnabled;
+            $def->definition_version = ((int) $def->definition_version) + 1;
+            $def->updated_by = $actorId;
+            $def->save();
+
+            $this->bumpConfigVersionLocked(
+                (string) $def->scope_key,
+                (string) $def->entity_type,
+                (string) $def->category_id,
+                $def->subcategory_id
+            );
+            $fresh = $def->fresh();
+            $this->auditService->log(
+                'product_field_definitions',
+                (string) $def->id,
+                $isEnabled ? 'ACTIVATE' : 'DEACTIVATE',
+                $previous,
+                $fresh->toApiArray()
+            );
+
+            return $fresh;
+        }, 3);
     }
 
     /**
-     * Reorder field definitions deterministically within one category & scope.
+     * Check safe deletion dependencies for a product or variant field definition.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function checkDependencies(string $id): ?array
+    {
+        $deps = $this->dependencyService ?? app(MasterDataDependencyService::class);
+
+        return $deps->checkProductFieldDefinitionDependencies($id);
+    }
+
+    /**
+     * Safely delete an unused field definition inside a locked transaction.
+     * Never cascades or deletes historical product/variant values.
+     *
+     * @return array<string, mixed>
+     */
+    public function deleteDefinition(string $id, ?string $actorId = null): array
+    {
+        $deps = $this->dependencyService ?? app(MasterDataDependencyService::class);
+
+        return DB::transaction(function () use ($id, $actorId, $deps): array {
+            /** @var ProductFieldDefinition|null $def */
+            $def = ProductFieldDefinition::query()->where('id', $id)->lockForUpdate()->first();
+            if (! $def) {
+                return [
+                    'found' => false,
+                    'can_delete' => false,
+                    'check' => null,
+                ];
+            }
+
+            $check = $deps->checkProductFieldDefinitionDependencies($id);
+            if ($check !== null && ! ($check['can_delete'] ?? false)) {
+                return [
+                    'found' => true,
+                    'can_delete' => false,
+                    'check' => $check,
+                ];
+            }
+
+            $previous = $def->toApiArray();
+            $scopeKey = (string) $def->scope_key;
+            $entityType = (string) $def->entity_type;
+            $categoryId = (string) $def->category_id;
+            $subcategoryId = $def->subcategory_id;
+
+            $def->delete();
+
+            $configVersion = $this->bumpConfigVersionLocked(
+                $scopeKey,
+                $entityType,
+                $categoryId,
+                $subcategoryId
+            );
+
+            $this->auditService->log(
+                'product_field_definitions',
+                $id,
+                'DELETE',
+                $previous,
+                [
+                    'deleted' => true,
+                    'deleted_by' => $actorId,
+                    'config_version' => $configVersion,
+                ]
+            );
+
+            return [
+                'found' => true,
+                'can_delete' => true,
+                'config_version' => $configVersion,
+                'id' => $id,
+            ];
+        }, 3);
+    }
+
+    /**
+     * Reorder field definitions deterministically within one entity type, category, optional subcategory & scope.
      *
      * @param  list<string>  $orderedIds
      * @return list<array<string, mixed>>
@@ -382,8 +587,15 @@ class ProductFieldConfigService
         ?string $businessId,
         array $orderedIds,
         ?string $actorId = null,
+        string $entityType = ProductFieldDefinition::ENTITY_PRODUCT,
+        ?string $subcategoryId = null,
     ): array {
+        $normalizedEntity = $this->normalizeEntityType(
+            trim($entityType) === '' ? ProductFieldDefinition::ENTITY_PRODUCT : $entityType
+        );
         $normalizedCat = $this->assertValidCategoryId($categoryId);
+        $normalizedSubcat = $this->normalizeAndValidateSubcategoryId($subcategoryId, $normalizedCat);
+        $subScopeKey = ProductFieldDefinition::subcategoryScopeKeyFor($normalizedSubcat);
         $normalizedBiz = $this->normalizeAndValidateBusinessId($businessId);
         $scopeKey = ProductFieldDefinition::scopeKeyFor($normalizedBiz);
         $cleanIds = array_values(array_unique(array_filter(array_map(
@@ -397,18 +609,31 @@ class ProductFieldConfigService
             ]);
         }
 
-        return DB::transaction(function () use ($normalizedCat, $scopeKey, $cleanIds, $actorId): array {
-            $defs = ProductFieldDefinition::query()
+        return DB::transaction(function () use (
+            $normalizedEntity,
+            $normalizedCat,
+            $normalizedSubcat,
+            $subScopeKey,
+            $scopeKey,
+            $cleanIds,
+            $actorId
+        ): array {
+            $defsQuery = ProductFieldDefinition::query()
                 ->whereIn('id', $cleanIds)
+                ->where('entity_type', $normalizedEntity)
                 ->where('category_id', $normalizedCat)
-                ->where('scope_key', $scopeKey)
+                ->where('scope_key', $scopeKey);
+            if (Schema::hasColumn('product_field_definitions', 'subcategory_scope_key')) {
+                $defsQuery->where('subcategory_scope_key', $subScopeKey);
+            }
+            $defs = $defsQuery
                 ->lockForUpdate()
                 ->get()
                 ->keyBy('id');
 
             if ($defs->count() !== count($cleanIds)) {
                 throw ValidationException::withMessages([
-                    'ordered_ids' => ['All reordered field IDs must belong to the target category and scope.'],
+                    'ordered_ids' => ['All reordered field IDs must belong to the target entity type, category, subcategory, and scope.'],
                 ]);
             }
 
@@ -423,10 +648,10 @@ class ProductFieldConfigService
                 $updated[] = $def->fresh()->toApiArray();
             }
 
-            $this->bumpConfigVersionLocked($scopeKey, ProductFieldDefinition::ENTITY_PRODUCT, $normalizedCat);
+            $this->bumpConfigVersionLocked($scopeKey, $normalizedEntity, $normalizedCat, $normalizedSubcat);
             $this->auditService->log(
                 'product_field_definitions',
-                "{$normalizedCat}:{$scopeKey}",
+                "{$normalizedEntity}:{$normalizedCat}:{$subScopeKey}:{$scopeKey}",
                 'REORDER',
                 null,
                 ['ordered_ids' => $cleanIds]
@@ -437,13 +662,7 @@ class ProductFieldConfigService
     }
 
     /**
-     * Validate and sanitize submitted custom field values for a product against active definitions.
-     *
-     * Rules:
-     * - Unknown fields (never defined for this business/category and not already on $existingValues) -> 422.
-     * - Disabled/obsolete fields are never required. Existing historical values on updates remain preserved
-     *   if unchanged or omitted; new/modified writes to a disabled field are rejected with 422.
-     * - Active enabled fields strictly enforce requiredness, type, options, and declarative constraints.
+     * Backward-compatible wrapper validating PRODUCT entity custom fields.
      *
      * @param  array<string, mixed>  $submittedValues
      * @param  array<string, mixed>  $existingValues
@@ -455,8 +674,41 @@ class ProductFieldConfigService
         array $submittedValues,
         array $existingValues = [],
         bool $isUpdate = false,
+        ?string $subcategoryId = null,
     ): array {
+        return $this->validateEntityCustomFields(
+            businessId: $businessId,
+            entityType: ProductFieldDefinition::ENTITY_PRODUCT,
+            categoryId: $categoryId,
+            subcategoryId: $subcategoryId,
+            submittedValues: $submittedValues,
+            existingValues: $existingValues,
+            isUpdate: $isUpdate,
+        );
+    }
+
+    /**
+     * Validate and sanitize submitted custom field values for a PRODUCT or VARIANT against active definitions.
+     *
+     * @param  array<string, mixed>  $submittedValues
+     * @param  array<string, mixed>  $existingValues
+     * @return array{values: array<string, mixed>, config_version: int, has_definitions: bool}
+     */
+    public function validateEntityCustomFields(
+        string $businessId,
+        string $entityType,
+        ?string $categoryId,
+        ?string $subcategoryId,
+        array $submittedValues,
+        array $existingValues = [],
+        bool $isUpdate = false,
+    ): array {
+        $normalizedEntity = $this->normalizeEntityType(
+            trim($entityType) === '' ? ProductFieldDefinition::ENTITY_PRODUCT : $entityType
+        );
         $normalizedCat = $categoryId !== null ? trim($categoryId) : '';
+        $normalizedSubcat = ($subcategoryId !== null && trim($subcategoryId) !== '') ? trim($subcategoryId) : null;
+
         if ($normalizedCat === '' || ! Schema::hasTable('product_field_definitions')) {
             if (! empty($submittedValues) && ! $isUpdate) {
                 $firstKey = (string) array_key_first($submittedValues);
@@ -472,7 +724,13 @@ class ProductFieldConfigService
             ];
         }
 
-        $resolved = $this->resolveForBusinessCategory($businessId, $normalizedCat, true);
+        $resolved = $this->resolveForBusinessCategory(
+            businessId: $businessId,
+            categoryId: $normalizedCat,
+            includeDisabled: true,
+            entityType: $normalizedEntity,
+            subcategoryId: $normalizedSubcat,
+        );
         $defsByKey = [];
         foreach ($resolved['fields'] as $def) {
             $defsByKey[(string) $def['field_key']] = $def;
@@ -508,7 +766,7 @@ class ProductFieldConfigService
                     $sanitized[$key] = $rawValue;
                     continue;
                 }
-                $errors["custom_fields.{$key}"][] = "Unknown or unauthorized custom field '{$key}' for this business and category.";
+                $errors["custom_fields.{$key}"][] = "Unknown or unauthorized custom field '{$key}' for this business, entity type, category, and subcategory.";
                 continue;
             }
 
@@ -534,7 +792,6 @@ class ProductFieldConfigService
 
             $hasSubmitted = array_key_exists($key, $submittedValues);
             if ($isUpdate && ! $hasSubmitted && array_key_exists($key, $existingValues)) {
-                // Partial updates preserve existing values unless omitted on initial create or cleared.
                 $rawVal = $existingValues[$key];
             } else {
                 $rawVal = $hasSubmitted ? $submittedValues[$key] : null;
@@ -582,6 +839,7 @@ class ProductFieldConfigService
         ?string $businessId,
         string $entityType,
         string $categoryId,
+        ?string $subcategoryId = null,
     ): int {
         if (! Schema::hasTable('product_field_config_versions')) {
             return 0;
@@ -592,40 +850,71 @@ class ProductFieldConfigService
             $scopes[] = trim($businessId);
         }
 
-        return (int) ProductFieldConfigVersion::query()
+        $query = ProductFieldConfigVersion::query()
             ->where('entity_type', $entityType)
             ->where('category_id', $categoryId)
-            ->whereIn('scope_key', array_values(array_unique($scopes)))
-            ->sum('config_version');
+            ->whereIn('scope_key', array_values(array_unique($scopes)));
+
+        if (Schema::hasColumn('product_field_config_versions', 'subcategory_scope_key')) {
+            $subScopes = [ProductFieldDefinition::CATEGORY_SCOPE_KEY];
+            $cleanSub = $subcategoryId !== null ? trim($subcategoryId) : '';
+            if ($cleanSub !== '') {
+                $subScopes[] = $cleanSub;
+            }
+            $query->whereIn('subcategory_scope_key', array_values(array_unique($subScopes)));
+        }
+
+        return (int) $query->sum('config_version');
     }
 
-    private function getAggregateConfigVersion(string $entityType): int
+    private function getAggregateConfigVersion(?string $entityType): int
     {
         if (! Schema::hasTable('product_field_config_versions')) {
             return 0;
         }
 
-        return (int) ProductFieldConfigVersion::query()
-            ->where('entity_type', $entityType)
-            ->sum('config_version');
+        $query = ProductFieldConfigVersion::query();
+        if ($entityType !== null && $entityType !== '') {
+            $query->where('entity_type', $entityType);
+        }
+
+        return (int) $query->sum('config_version');
     }
 
-    private function bumpConfigVersionLocked(string $scopeKey, string $entityType, string $categoryId): int
-    {
-        $row = ProductFieldConfigVersion::query()
+    private function bumpConfigVersionLocked(
+        string $scopeKey,
+        string $entityType,
+        string $categoryId,
+        ?string $subcategoryId = null,
+    ): int {
+        $normalizedSub = $subcategoryId !== null && trim($subcategoryId) !== '' ? trim($subcategoryId) : null;
+        $subScopeKey = ProductFieldDefinition::subcategoryScopeKeyFor($normalizedSub);
+        $hasSubcatColumn = Schema::hasColumn('product_field_config_versions', 'subcategory_scope_key');
+
+        $query = ProductFieldConfigVersion::query()
             ->where('scope_key', $scopeKey)
             ->where('entity_type', $entityType)
-            ->where('category_id', $categoryId)
-            ->lockForUpdate()
-            ->first();
+            ->where('category_id', $categoryId);
+        if ($hasSubcatColumn) {
+            $query->where('subcategory_scope_key', $subScopeKey);
+        }
+
+        $row = $query->lockForUpdate()->first();
 
         if (! $row) {
-            $row = ProductFieldConfigVersion::query()->create([
+            $createData = [
                 'scope_key' => $scopeKey,
                 'entity_type' => $entityType,
                 'category_id' => $categoryId,
                 'config_version' => 1,
-            ]);
+            ];
+            if ($hasSubcatColumn) {
+                $createData['subcategory_scope_key'] = $subScopeKey;
+            }
+            if (Schema::hasColumn('product_field_config_versions', 'subcategory_id')) {
+                $createData['subcategory_id'] = $normalizedSub;
+            }
+            ProductFieldConfigVersion::query()->create($createData);
 
             return 1;
         }
@@ -639,13 +928,56 @@ class ProductFieldConfigService
     private function normalizeEntityType(mixed $raw): string
     {
         $upper = strtoupper(trim((string) $raw));
-        if ($upper !== ProductFieldDefinition::ENTITY_PRODUCT) {
+        if (! in_array($upper, ProductFieldDefinition::SUPPORTED_ENTITY_TYPES, true)) {
             throw ValidationException::withMessages([
-                'entity_type' => ['Only PRODUCT entity_type is supported in this phase.'],
+                'entity_type' => ['Unsupported entity_type. Allowed: '.implode(', ', ProductFieldDefinition::SUPPORTED_ENTITY_TYPES).'.'],
             ]);
         }
 
         return $upper;
+    }
+
+    private function normalizeAndValidateSubcategoryId(mixed $raw, string $categoryId): ?string
+    {
+        $trimmed = $raw !== null ? trim((string) $raw) : '';
+        if ($trimmed === '') {
+            return null;
+        }
+
+        if (Schema::hasTable('product_subcategories')) {
+            $subcat = DB::table('product_subcategories')
+                ->where('id', $trimmed)
+                ->where('is_deleted', 0)
+                ->first(['id', 'category_id']);
+            if (! $subcat) {
+                throw ValidationException::withMessages([
+                    'subcategory_id' => ["Subcategory '{$trimmed}' was not found."],
+                ]);
+            }
+            if ((string) ($subcat->category_id ?? '') !== $categoryId) {
+                throw ValidationException::withMessages([
+                    'subcategory_id' => ["Subcategory '{$trimmed}' belongs to category '{$subcat->category_id}', not '{$categoryId}'."],
+                ]);
+            }
+        }
+
+        return $trimmed;
+    }
+
+    private function assertSubcategoryMatchesCategoryIfPresent(string $subcategoryId, string $categoryId): void
+    {
+        if (! Schema::hasTable('product_subcategories')) {
+            return;
+        }
+        $subcat = DB::table('product_subcategories')
+            ->where('id', $subcategoryId)
+            ->where('is_deleted', 0)
+            ->first(['id', 'category_id']);
+        if ($subcat && (string) ($subcat->category_id ?? '') !== $categoryId) {
+            throw ValidationException::withMessages([
+                'subcategory_id' => ["Subcategory '{$subcategoryId}' belongs to category '{$subcat->category_id}', not '{$categoryId}'."],
+            ]);
+        }
     }
 
     private function assertValidCategoryId(string $raw): string

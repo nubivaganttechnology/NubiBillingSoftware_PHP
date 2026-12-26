@@ -7,6 +7,7 @@ use App\Models\SubscriptionAuditLog;
 use App\Models\SubscriptionPayment;
 use App\Models\SubscriptionPaymentAttempt;
 use App\Services\Subscription\Gateway\SubscriptionGatewayOrchestrator;
+use App\Services\Subscription\SubscriptionNotificationService;
 use Illuminate\Contracts\View\View;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\URL;
@@ -98,7 +99,17 @@ class SubscriptionCheckoutController extends Controller
 
         /** @var SubscriptionPayment $updated */
         $updated = $reconciled['payment'];
-        $updated->load(['plan', 'business', 'attempts']);
+        $updated->load(['plan', 'business', 'attempts', 'subscription']);
+
+        if (($reconciled['reconciled'] ?? false) && $updated->subscription !== null) {
+            try {
+                app(SubscriptionNotificationService::class)->notifySubscriptionActivated(
+                    $updated->subscription,
+                    'Online payment verified'
+                );
+            } catch (\Throwable) {
+            }
+        }
 
         return $this->renderPaymentView(
             $updated,

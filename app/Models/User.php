@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Casts\PepperedPasswordCast;
 use App\Http\Controllers\Api\V1\SyncController;
 use Database\Factories\UserFactory;
 use Filament\Models\Contracts\FilamentUser;
@@ -65,7 +66,7 @@ class User extends Authenticatable implements FilamentUser
             'email_verified_at' => 'datetime',
             'activated_at' => 'datetime',
             'terms_accepted_at' => 'datetime',
-            'password' => 'hashed',
+            'password' => PepperedPasswordCast::class,
             'is_deleted' => 'boolean',
             'version' => 'integer',
         ];

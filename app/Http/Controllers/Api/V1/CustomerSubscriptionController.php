@@ -19,6 +19,7 @@ use App\Services\Subscription\SubscriptionEntitlementService;
 use App\Services\Subscription\SubscriptionLicenseService;
 use App\Services\Subscription\SubscriptionLicenseVerifier;
 use App\Services\Subscription\SubscriptionLifecycleService;
+use App\Services\Subscription\SubscriptionNotificationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -237,6 +238,15 @@ class CustomerSubscriptionController extends Controller
                 actorId: (string) $request->user()->id,
             );
             $payment = $reconcileResult['payment'];
+            if (! ($reconcileResult['idempotent_replay'] ?? false) && $payment->subscription) {
+                try {
+                    app(SubscriptionNotificationService::class)->notifySubscriptionActivated(
+                        $payment->subscription,
+                        'Online payment verified'
+                    );
+                } catch (\Throwable) {
+                }
+            }
         }
 
         return ApiResponse::success([
@@ -285,6 +295,14 @@ class CustomerSubscriptionController extends Controller
             reason: $validated['reason'] ?? 'Customer Switch Now',
             idempotencyKey: $validated['idempotency_key'] ?? null,
         );
+
+        try {
+            app(SubscriptionNotificationService::class)->notifySubscriptionActivated(
+                $activated,
+                'Switched to queued plan'
+            );
+        } catch (\Throwable) {
+        }
 
         return ApiResponse::success([
             'active_subscription' => $this->serializeSubscription($activated),

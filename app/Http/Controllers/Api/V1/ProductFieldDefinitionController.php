@@ -9,6 +9,7 @@ use App\Models\ProductFieldDefinition;
 use App\Services\ProductFieldConfigService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 class ProductFieldDefinitionController extends Controller
@@ -22,6 +23,7 @@ class ProductFieldDefinitionController extends Controller
         $filters = [
             'entity_type' => $request->query('entity_type', ProductFieldDefinition::ENTITY_PRODUCT),
             'category_id' => $request->query('category_id'),
+            'subcategory_id' => $request->query('subcategory_id'),
             'business_id' => $request->query('business_id'),
             'include_global' => $request->has('include_global')
                 ? filter_var($request->query('include_global'), FILTER_VALIDATE_BOOLEAN)
@@ -40,9 +42,25 @@ class ProductFieldDefinitionController extends Controller
                 ->get(['id', 'name', 'slug', 'status'])
                 ->toArray()
             : [];
+        $subcategories = Schema::hasTable('product_subcategories')
+            ? DB::table('product_subcategories')
+                ->where('is_deleted', 0)
+                ->orderBy('display_order')
+                ->orderBy('name')
+                ->get(['id', 'category_id', 'name', 'slug', 'status'])
+                ->map(static fn (object $row): array => [
+                    'id' => (string) $row->id,
+                    'category_id' => (string) $row->category_id,
+                    'name' => (string) $row->name,
+                    'slug' => $row->slug !== null ? (string) $row->slug : null,
+                    'status' => (string) ($row->status ?? 'ACTIVE'),
+                ])
+                ->all()
+            : [];
 
         return ApiResponse::success(array_merge($result, [
             'categories' => $categories,
+            'subcategories' => $subcategories,
         ]), 'Product field definitions retrieved.');
     }
 
@@ -52,6 +70,7 @@ class ProductFieldDefinitionController extends Controller
             'business_id' => ['nullable', 'string', 'max:100'],
             'entity_type' => ['nullable', 'string', 'max:32'],
             'category_id' => ['required', 'string', 'max:100'],
+            'subcategory_id' => ['nullable', 'string', 'max:100'],
             'field_key' => ['required', 'string', 'max:64'],
             'field_label' => ['required', 'string', 'max:120'],
             'field_type' => ['required', 'string', 'max:24'],
@@ -66,7 +85,8 @@ class ProductFieldDefinitionController extends Controller
         $version = $this->fieldService->getEffectiveConfigVersion(
             $def->business_id,
             (string) $def->entity_type,
-            (string) $def->category_id
+            (string) $def->category_id,
+            $def->subcategory_id
         );
 
         return ApiResponse::success([
@@ -80,6 +100,7 @@ class ProductFieldDefinitionController extends Controller
         $validated = $request->validate([
             'entity_type' => ['sometimes', 'string', 'max:32'],
             'category_id' => ['sometimes', 'string', 'max:100'],
+            'subcategory_id' => ['sometimes', 'nullable', 'string', 'max:100'],
             'field_key' => ['sometimes', 'string', 'max:64'],
             'field_label' => ['sometimes', 'required', 'string', 'max:120'],
             'field_type' => ['sometimes', 'required', 'string', 'max:24'],
@@ -94,7 +115,8 @@ class ProductFieldDefinitionController extends Controller
         $version = $this->fieldService->getEffectiveConfigVersion(
             $def->business_id,
             (string) $def->entity_type,
-            (string) $def->category_id
+            (string) $def->category_id,
+            $def->subcategory_id
         );
 
         return ApiResponse::success([
@@ -113,7 +135,8 @@ class ProductFieldDefinitionController extends Controller
         $version = $this->fieldService->getEffectiveConfigVersion(
             $def->business_id,
             (string) $def->entity_type,
-            (string) $def->category_id
+            (string) $def->category_id,
+            $def->subcategory_id
         );
 
         return ApiResponse::success([
@@ -122,25 +145,74 @@ class ProductFieldDefinitionController extends Controller
         ], 'Product field definition status updated.');
     }
 
+    public function dependenciesSuperUser(string $id): JsonResponse
+    {
+        $check = $this->fieldService->checkDependencies($id);
+        if (! $check) {
+            return ApiResponse::error('Product field definition not found.', 404, null, 'FIELD_DEFINITION_NOT_FOUND');
+        }
+
+        return ApiResponse::success($check, 'Product field definition dependency check completed.');
+    }
+
+    public function destroySuperUser(Request $request, string $id): JsonResponse
+    {
+        $result = $this->fieldService->deleteDefinition($id, (string) $request->user()?->id);
+
+        if (! ($result['found'] ?? false)) {
+            return ApiResponse::error('Product field definition not found.', 404, null, 'FIELD_DEFINITION_NOT_FOUND');
+        }
+
+        if (! ($result['can_delete'] ?? false)) {
+            $check = $result['check'] ?? [];
+            $reasons = $check['block_reasons'] ?? ['Cannot delete field definition because protected references exist.'];
+
+            return ApiResponse::error(
+                $reasons[0] ?? 'Cannot delete field definition because protected references exist.',
+                422,
+                ['deletion' => $reasons],
+                'DEPENDENCY_BLOCKED',
+                $check
+            );
+        }
+
+        return ApiResponse::success([
+            'deleted' => true,
+            'id' => $id,
+            'status' => 'DELETED',
+            'config_version' => $result['config_version'] ?? null,
+        ], 'Product field definition safely deleted.');
+    }
+
     public function reorderSuperUser(Request $request): JsonResponse
     {
         $validated = $request->validate([
+            'entity_type' => ['nullable', 'string', 'max:32'],
             'category_id' => ['required', 'string', 'max:100'],
+            'subcategory_id' => ['nullable', 'string', 'max:100'],
             'business_id' => ['nullable', 'string', 'max:100'],
             'ordered_ids' => ['required', 'array', 'min:1'],
             'ordered_ids.*' => ['required', 'string', 'max:64'],
         ]);
+
+        $entityType = (string) ($validated['entity_type'] ?? ProductFieldDefinition::ENTITY_PRODUCT);
+        $subcategoryId = isset($validated['subcategory_id']) && trim((string) $validated['subcategory_id']) !== ''
+            ? trim((string) $validated['subcategory_id'])
+            : null;
 
         $updated = $this->fieldService->reorderDefinitions(
             categoryId: (string) $validated['category_id'],
             businessId: $validated['business_id'] ?? null,
             orderedIds: $validated['ordered_ids'],
             actorId: (string) $request->user()?->id,
+            entityType: $entityType,
+            subcategoryId: $subcategoryId,
         );
         $version = $this->fieldService->getEffectiveConfigVersion(
             $validated['business_id'] ?? null,
-            ProductFieldDefinition::ENTITY_PRODUCT,
-            (string) $validated['category_id']
+            strtoupper(trim($entityType)) ?: ProductFieldDefinition::ENTITY_PRODUCT,
+            (string) $validated['category_id'],
+            $subcategoryId,
         );
 
         return ApiResponse::success([
@@ -172,12 +244,32 @@ class ProductFieldDefinitionController extends Controller
             return ApiResponse::error('category_id is required.', 422, null, 'CATEGORY_REQUIRED');
         }
 
-        $resolved = $this->fieldService->resolveForBusinessCategory($businessId, $categoryId, false);
+        $entityType = trim((string) (
+            $request->query('entity_type')
+            ?? $request->query('entityType')
+            ?? ProductFieldDefinition::ENTITY_PRODUCT
+        ));
+        if ($entityType === '') {
+            $entityType = ProductFieldDefinition::ENTITY_PRODUCT;
+        }
+        $rawSubcat = $request->query('subcategory_id') ?? $request->query('subcategoryId');
+        $subcategoryId = $rawSubcat !== null && trim((string) $rawSubcat) !== ''
+            ? trim((string) $rawSubcat)
+            : null;
+
+        $resolved = $this->fieldService->resolveForBusinessCategory(
+            businessId: $businessId,
+            categoryId: $categoryId,
+            includeDisabled: false,
+            entityType: $entityType,
+            subcategoryId: $subcategoryId,
+        );
 
         return ApiResponse::success([
             'business_id' => $resolved['business_id'],
             'entity_type' => $resolved['entity_type'],
             'category_id' => $resolved['category_id'],
+            'subcategory_id' => $resolved['subcategory_id'],
             'config_version' => $resolved['config_version'],
             'fields' => $resolved['fields'],
             'disabled_keys' => $resolved['disabled_keys'],

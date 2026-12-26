@@ -36,11 +36,24 @@ class SuperUserDataTransferController extends Controller
         }
     }
 
+    private function ensurePlatformSuperUser(Request $request): ?JsonResponse
+    {
+        $actor = $request->user();
+        if (! $actor instanceof User || ! $actor->isPlatformSuperUser()) {
+            return ApiResponse::error('Platform SuperUser authorization is required for data transfer operations.', 403, null, 'FORBIDDEN');
+        }
+
+        return null;
+    }
+
     /**
      * List users (paginated) with their online session status for Data Backup & Restore.
      */
     public function users(Request $request): JsonResponse
     {
+        if ($denied = $this->ensurePlatformSuperUser($request)) {
+            return $denied;
+        }
         $search = strtolower(trim((string) $request->query('search', '')));
         $roleFilter = strtoupper((string) $request->query('role', 'ALL'));
         $onlineOnly = filter_var($request->query('online_only', false), FILTER_VALIDATE_BOOLEAN);
@@ -144,6 +157,10 @@ class SuperUserDataTransferController extends Controller
      */
     public function manifest(Request $request): JsonResponse
     {
+        if ($denied = $this->ensurePlatformSuperUser($request)) {
+            return $denied;
+        }
+
         $validated = $request->validate([
             'scope' => 'required|in:user,whole_db',
             'user_id' => 'required_if:scope,user|nullable|string',
@@ -184,6 +201,10 @@ class SuperUserDataTransferController extends Controller
      */
     public function exportChunk(Request $request): JsonResponse
     {
+        if ($denied = $this->ensurePlatformSuperUser($request)) {
+            return $denied;
+        }
+
         $validated = $request->validate([
             'scope' => 'required|in:user,whole_db',
             'user_id' => 'required_if:scope,user|nullable|string',
@@ -193,7 +214,7 @@ class SuperUserDataTransferController extends Controller
             'offset' => 'nullable|integer|min:0',
             'batch_size' => 'nullable|integer|min:1|max:2000',
             'include_schema' => 'nullable|boolean',
-            'redact_secrets' => 'nullable|boolean',
+            'redact_secrets' => 'nullable',
             'sql_mode' => 'nullable|in:UPSERT,REPLACE,INSERT_IGNORE',
             'include_global' => 'nullable|boolean',
             'include_system_tables' => 'nullable|boolean',
@@ -211,7 +232,8 @@ class SuperUserDataTransferController extends Controller
                 batchSize: (int) ($validated['batch_size'] ?? 500),
                 options: [
                     'include_schema' => filter_var($validated['include_schema'] ?? true, FILTER_VALIDATE_BOOLEAN),
-                    'redact_secrets' => filter_var($validated['redact_secrets'] ?? true, FILTER_VALIDATE_BOOLEAN),
+                    // Force server-side secret redaction regardless of any caller-supplied redact_secrets flag.
+                    'redact_secrets' => true,
                     'sql_mode' => $validated['sql_mode'] ?? 'UPSERT',
                     'include_global' => filter_var($validated['include_global'] ?? true, FILTER_VALIDATE_BOOLEAN),
                     'include_system_tables' => filter_var($validated['include_system_tables'] ?? true, FILTER_VALIDATE_BOOLEAN),
@@ -230,6 +252,10 @@ class SuperUserDataTransferController extends Controller
      */
     public function importPrepare(Request $request): JsonResponse
     {
+        if ($denied = $this->ensurePlatformSuperUser($request)) {
+            return $denied;
+        }
+
         $validated = $request->validate([
             'scope' => 'required|in:whole_db',
             'mode' => 'required|in:merge,clean_replace',
@@ -268,6 +294,10 @@ class SuperUserDataTransferController extends Controller
      */
     public function importChunk(Request $request): JsonResponse
     {
+        if ($denied = $this->ensurePlatformSuperUser($request)) {
+            return $denied;
+        }
+
         $validated = $request->validate([
             'scope' => 'required|in:user,whole_db',
             'target_user_id' => 'required_if:scope,user|nullable|string',
@@ -320,6 +350,10 @@ class SuperUserDataTransferController extends Controller
      */
     public function requestLocalSqlDump(Request $request, string $sessionId): JsonResponse
     {
+        if ($denied = $this->ensurePlatformSuperUser($request)) {
+            return $denied;
+        }
+
         $validated = $request->validate([
             'batch_size' => 'nullable|integer|min:50|max:1500',
             'include_catalogue' => 'nullable|boolean',
@@ -377,8 +411,12 @@ class SuperUserDataTransferController extends Controller
     /**
      * Poll client upload progress for a LocalSQL dump job.
      */
-    public function localSqlStatus(string $jobId): JsonResponse
+    public function localSqlStatus(Request $request, string $jobId): JsonResponse
     {
+        if ($denied = $this->ensurePlatformSuperUser($request)) {
+            return $denied;
+        }
+
         if (! $this->isValidJobId($jobId)) {
             return ApiResponse::error('Invalid job ID.', 422);
         }
@@ -396,6 +434,10 @@ class SuperUserDataTransferController extends Controller
      */
     public function downloadLocalSql(Request $request, string $jobId): JsonResponse
     {
+        if ($denied = $this->ensurePlatformSuperUser($request)) {
+            return $denied;
+        }
+
         if (! $this->isValidJobId($jobId)) {
             return ApiResponse::error('Invalid job ID.', 422);
         }

@@ -272,6 +272,116 @@ class ProductMasterContextTest extends TestCase
         $this->assertFalse($compatibility->businessSubtypesMatch('PAINTS', 'BST-TOOLS'));
     }
 
+    public function test_product_masters_excludes_inactive_and_deleted_categories_while_preserving_active_and_business_scopes(): void
+    {
+        $this->insertBusinessType('BT-ELECTRONICS');
+        $this->insertBusinessType('BT-ELECTRICAL');
+        $this->insertSubtype('BST-PAINTS', 'BT-HARDWARE');
+        $this->insertBusiness('BUS-HW', 'OWNER-1', 'BT-HARDWARE', 'BST-PAINTS');
+        $this->insertBusiness('BUS-OTHER', 'OWNER-1', 'BT-ELECTRONICS');
+        $this->insertOutlet('OUT-HW', 'BUS-HW', 'BST-PAINTS');
+
+        // Active mapped Hardware category (payload status omitted/null as in legacy rows)
+        DB::table('product_categories')->insert([
+            'id' => 'CAT-HW-ACTIVE',
+            'name' => 'Interior Wall Coatings',
+            'status' => 'ACTIVE',
+            'is_deleted' => 0,
+            'payload' => json_encode(['fields' => ['categoryId' => 'CAT-HW-ACTIVE', 'name' => 'Interior Wall Coatings']]),
+        ]);
+        DB::table('business_type_category')->insert([
+            'business_type_id' => 'BT-HARDWARE',
+            'category_id' => 'CAT-HW-ACTIVE',
+        ]);
+
+        // Lowercase active status is preserved
+        $this->insertCategory('CAT-HW-LOWER', 'Primers', 'BT-HARDWARE');
+
+        // Inactive via SQL column (legacy Hardware inactive category case)
+        DB::table('product_categories')->insert([
+            'id' => 'CAT-HW-INACTIVE-COL',
+            'name' => 'Metal Paints',
+            'status' => 'INACTIVE',
+            'is_deleted' => 0,
+            'payload' => json_encode(['fields' => ['categoryId' => 'CAT-HW-INACTIVE-COL', 'name' => 'Metal Paints', 'status' => 'INACTIVE']]),
+        ]);
+        DB::table('business_type_category')->insert([
+            'business_type_id' => 'BT-HARDWARE',
+            'category_id' => 'CAT-HW-INACTIVE-COL',
+        ]);
+
+        // Inactive via payload status even if SQL status is active
+        DB::table('product_categories')->insert([
+            'id' => 'CAT-HW-INACTIVE-PAYLOAD',
+            'name' => 'Wallpapers',
+            'status' => 'active',
+            'is_deleted' => 0,
+            'payload' => json_encode(['fields' => ['categoryId' => 'CAT-HW-INACTIVE-PAYLOAD', 'name' => 'Wallpapers', 'status' => 'INACTIVE']]),
+        ]);
+        DB::table('business_type_category')->insert([
+            'business_type_id' => 'BT-HARDWARE',
+            'category_id' => 'CAT-HW-INACTIVE-PAYLOAD',
+        ]);
+
+        // Soft-deleted category remains excluded even if status is ACTIVE
+        DB::table('product_categories')->insert([
+            'id' => 'CAT-HW-DELETED',
+            'name' => 'Deleted Coatings',
+            'status' => 'ACTIVE',
+            'is_deleted' => 1,
+            'payload' => json_encode(['fields' => ['categoryId' => 'CAT-HW-DELETED', 'name' => 'Deleted Coatings', 'status' => 'ACTIVE']]),
+        ]);
+        DB::table('business_type_category')->insert([
+            'business_type_id' => 'BT-HARDWARE',
+            'category_id' => 'CAT-HW-DELETED',
+        ]);
+
+        // Business-type isolation: Electronics & Electrical categories must not appear for Hardware
+        $this->insertCategory('CAT-ELEC', 'Electronics', 'BT-ELECTRONICS');
+        $this->insertCategory('CAT-ELECTRICAL', 'Switches & Sockets', 'BT-ELECTRICAL');
+
+        // Business-scoped active categories: own business included, other business excluded
+        DB::table('product_categories')->insert([
+            'id' => 'CAT-BUS-HW-OWN',
+            'business_id' => 'BUS-HW',
+            'name' => 'Custom Hardware Mix',
+            'status' => 'ACTIVE',
+            'is_deleted' => 0,
+            'payload' => json_encode(['fields' => ['categoryId' => 'CAT-BUS-HW-OWN', 'name' => 'Custom Hardware Mix', 'status' => 'ACTIVE']]),
+        ]);
+        DB::table('product_categories')->insert([
+            'id' => 'CAT-BUS-OTHER',
+            'business_id' => 'BUS-OTHER',
+            'name' => 'Other Business Category',
+            'status' => 'ACTIVE',
+            'is_deleted' => 0,
+            'payload' => json_encode(['fields' => ['categoryId' => 'CAT-BUS-OTHER', 'name' => 'Other Business Category', 'status' => 'ACTIVE']]),
+        ]);
+
+        $response = $this->actingAs($this->user('OWNER-1'))
+            ->getJson('/api/v1/product-masters?business_id=BUS-HW&outlet_id=OUT-HW')
+            ->assertOk();
+
+        $returnedIds = array_column($response->json('data.categories'), 'id');
+        sort($returnedIds);
+
+        $this->assertSame(['CAT-BUS-HW-OWN', 'CAT-HW-ACTIVE', 'CAT-HW-LOWER'], $returnedIds);
+        $this->assertNotContains('CAT-HW-INACTIVE-COL', $returnedIds);
+        $this->assertNotContains('CAT-HW-INACTIVE-PAYLOAD', $returnedIds);
+        $this->assertNotContains('CAT-HW-DELETED', $returnedIds);
+        $this->assertNotContains('CAT-ELEC', $returnedIds);
+        $this->assertNotContains('CAT-ELECTRICAL', $returnedIds);
+        $this->assertNotContains('CAT-BUS-OTHER', $returnedIds);
+
+        // Verify Electronics business receives only its own active category
+        $elecResponse = $this->actingAs($this->user('OWNER-1'))
+            ->getJson('/api/v1/product-masters?business_id=BUS-OTHER')
+            ->assertOk();
+        $elecIds = array_column($elecResponse->json('data.categories'), 'id');
+        sort($elecIds);
+        $this->assertSame(['CAT-BUS-OTHER', 'CAT-ELEC'], $elecIds);
+    }
+
     private function assertInvalidBusinessSubtype(): void
     {
         $context = $this->resolveContext($this->user('OWNER-1'), ['business_id' => 'BUS-1']);

@@ -20,7 +20,7 @@ class AdminController extends Controller
 {
     /**
      * Update user activation status.
-     * Admin can only set ACTIVE if Aadhaar and PAN are APPROVED and email is verified.
+     * Admin can only set ACTIVE if Voter ID (or legacy Aadhaar) and PAN are APPROVED and email is verified.
      */
     public function updateUserStatus(UpdateUserStatusRequest $request, string $id): JsonResponse
     {
@@ -39,10 +39,20 @@ class AdminController extends Controller
             }
 
             if (! $isStaff) {
+                $voter = $user->voterDocument;
                 $aadhaar = $user->aadhaarDocument;
-                if (! $aadhaar || ! $aadhaar->isApproved()) {
+                if ($voter) {
+                    if (! $voter->isApproved()) {
+                        return ApiResponse::error(
+                            'Cannot activate user until their Voter ID card is approved.',
+                            422,
+                            null,
+                            'ACTIVATION_PREREQUISITE_FAILED'
+                        );
+                    }
+                } elseif (! $aadhaar || ! $aadhaar->isApproved()) {
                     return ApiResponse::error(
-                        'Cannot activate user until their Aadhaar card is approved.',
+                        'Cannot activate user until their Voter ID card is approved.',
                         422,
                         null,
                         'ACTIVATION_PREREQUISITE_FAILED'

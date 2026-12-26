@@ -3,7 +3,23 @@
         Options -MultiViews -Indexes
     </IfModule>
 
+    <IfModule mod_headers.c>
+        Header always unset X-Powered-By
+        Header always unset Server
+    </IfModule>
+
+    # Block direct web access to dotfiles and sensitive files
+    <FilesMatch "(^\.(?!well-known)|^composer\.(json|lock)$|^package\.json$|\.(env|bak|sql|log|ini)$)">
+        <IfModule mod_authz_core.c>
+            Require all denied
+        </IfModule>
+    </FilesMatch>
+
     RewriteEngine On
+
+    # Reject HTTP TRACE/TRACK methods (XST mitigation)
+    RewriteCond %{REQUEST_METHOD} ^(TRACE|TRACK) [NC]
+    RewriteRule .* - [F,L]
 
     # Handle Authorization Header
     RewriteCond %{HTTP:Authorization} .

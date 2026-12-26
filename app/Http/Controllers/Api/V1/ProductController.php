@@ -289,6 +289,8 @@ class ProductController extends Controller
                 'isActive' => (($vFields['status'] ?? 'ACTIVE') === 'ACTIVE'),
                 'quantitySlabs' => $vFields['quantitySlabs'] ?? $vFields['quantity_slabs'] ?? [],
                 'attributeValues' => ! empty($vFields['attributeValues']) ? $vFields['attributeValues'] : (object) [],
+                'customFields' => ! empty($vFields['customFields']) ? $vFields['customFields'] : (object) [],
+                'customFieldConfigVersion' => (int) ($vFields['customFieldConfigVersion'] ?? 0),
             ];
         }
 
@@ -594,6 +596,8 @@ class ProductController extends Controller
                     'isActive' => (($vFields['status'] ?? 'ACTIVE') === 'ACTIVE'),
                     'quantitySlabs' => $vFields['quantitySlabs'] ?? $vFields['quantity_slabs'] ?? ($fields['quantitySlabs'] ?? $fields['quantity_slabs'] ?? []),
                     'attributeValues' => ! empty($vAttrs) ? $vAttrs : (object) [],
+                    'customFields' => ! empty($vFields['customFields']) ? $vFields['customFields'] : (object) [],
+                    'customFieldConfigVersion' => (int) ($vFields['customFieldConfigVersion'] ?? 0),
                 ];
                 $vResolved = $this->unitService->resolveVariantUnitConfig(array_merge($vFields, $baseVariantRow), $fields, $businessId);
                 $variants[] = array_merge($baseVariantRow, [
@@ -857,6 +861,7 @@ class ProductController extends Controller
             'category_id' => ['nullable', 'string'],
             'categoryId' => ['nullable', 'string'],
             'category' => ['nullable', 'string'],
+            'subcategory_id' => ['nullable', 'string'],
             'subcategoryId' => ['nullable', 'string'],
             'subcategory' => ['nullable', 'string'],
             'description' => ['nullable', 'string', 'max:1000'],
@@ -911,7 +916,7 @@ class ProductController extends Controller
         $category = $request->input('category');
         $categoryId = $request->input('category_id') ?? $request->input('categoryId');
         $subcategory = $request->input('subcategory');
-        $subcategoryId = $request->input('subcategoryId');
+        $subcategoryId = $request->input('subcategory_id') ?? $request->input('subcategoryId');
         $masterProductIdRaw = trim((string) ($request->input('master_product_id') ?? $request->input('masterProductId') ?? ''));
         $masterProductId = $masterProductIdRaw !== '' ? $masterProductIdRaw : null;
         $description = $request->input('description');
@@ -943,30 +948,31 @@ class ProductController extends Controller
 
         $categoryIdCheck = is_string($categoryId) ? trim($categoryId) : '';
         $subcategoryIdCheck = is_string($subcategoryId) ? trim($subcategoryId) : '';
-        if ($categoryIdCheck !== '' && $subcategoryIdCheck !== '' && Schema::hasTable('product_subcategories')) {
-            $subcatRow = DB::table('product_subcategories')
-                ->where('id', $subcategoryIdCheck)
-                ->where('is_deleted', 0)
-                ->first();
-            if ($subcatRow) {
-                $parentCatId = trim((string) ($subcatRow->category_id ?? ''));
-                if ($parentCatId !== '' && $parentCatId !== $categoryIdCheck) {
-                    return ApiResponse::error(
-                        "Subcategory {$subcategoryIdCheck} belongs to category {$parentCatId}, not {$categoryIdCheck}.",
-                        422,
-                        ['subcategoryId' => ["Subcategory belongs to category {$parentCatId}."]],
-                        'CATEGORY_SUBCATEGORY_MISMATCH'
-                    );
-                }
-            }
+        $classificationError = app(\App\Services\ProductClassificationValidator::class)->validate(
+            businessId: $businessId,
+            categoryId: $categoryIdCheck !== '' ? $categoryIdCheck : null,
+            subcategoryId: $subcategoryIdCheck !== '' ? $subcategoryIdCheck : null,
+            brandId: $brandId,
+            requireSubcategoryIfAvailable: $categoryIdCheck !== '',
+        );
+        if ($classificationError !== null) {
+            return ApiResponse::error(
+                $classificationError['message'],
+                422,
+                $classificationError['errors'],
+                $classificationError['code']
+            );
         }
         $attributeValues = (array) ($request->input('attribute_values') ?? $request->input('attributeValues') ?? []);
         $hasExplicitCustom = $request->has('custom_fields') || $request->has('customFields');
         $hasAttrCustom = isset($attributeValues['customAttributes']) && is_array($attributeValues['customAttributes']);
         $categoryIdStr = $categoryId !== null ? trim((string) $categoryId) : '';
+        $subcategoryIdStr = $subcategoryIdCheck !== '' ? $subcategoryIdCheck : null;
         $fieldService = $this->productFieldConfigService();
         $hasDynamicDefs = $categoryIdStr !== ''
-            && ! empty($fieldService->resolveForBusinessCategory($businessId, $categoryIdStr, true)['fields']);
+            && ! empty($fieldService->resolveForBusinessCategory($businessId, $categoryIdStr, true, 'PRODUCT', $subcategoryIdStr)['fields']);
+        $hasVariantDynamicDefs = $categoryIdStr !== ''
+            && ! empty($fieldService->resolveForBusinessCategory($businessId, $categoryIdStr, true, 'VARIANT', $subcategoryIdStr)['fields']);
 
         if ($hasExplicitCustom || $hasDynamicDefs) {
             $submittedCustomFields = $hasExplicitCustom
@@ -978,6 +984,7 @@ class ProductController extends Controller
                 submittedValues: $submittedCustomFields,
                 existingValues: [],
                 isUpdate: false,
+                subcategoryId: $subcategoryIdStr,
             );
             $customFieldsOut = $validatedCustom['values'];
             $customFieldConfigVersionOut = $validatedCustom['config_version'];
@@ -990,7 +997,8 @@ class ProductController extends Controller
             $customFieldConfigVersionOut = $fieldService->getEffectiveConfigVersion(
                 $businessId,
                 'PRODUCT',
-                $categoryIdStr
+                $categoryIdStr,
+                $subcategoryIdStr
             );
         }
         $quantitySlabs = (array) ($request->input('quantity_slabs') ?? $request->input('quantitySlabs') ?? []);
@@ -1115,6 +1123,22 @@ class ProductController extends Controller
             $vSku = $vSkuInput !== '' ? $vSkuInput : 'SKU-'.strtoupper(Str::random(6));
 
             $vAttrs = (array) ($v['attributeValues'] ?? $v['attribute_values'] ?? []);
+            $vCustomResolution = $this->resolveVariantCustomFieldsForSave(
+                fieldService: $fieldService,
+                businessId: $businessId,
+                categoryId: $categoryIdStr,
+                subcategoryId: $subcategoryIdStr,
+                variantInput: is_array($v) ? $v : [],
+                variantAttrs: $vAttrs,
+                existingVariantCustom: [],
+                isUpdate: false,
+                variantIndex: $vIndex,
+                hasVariantDynamicDefs: $hasVariantDynamicDefs,
+                forceValidate: $hasVariantDynamicDefs,
+            );
+            $vAttrs = $vCustomResolution['attributeValues'];
+            $vCustomFieldsOut = $vCustomResolution['customFields'];
+            $vCustomConfigVersionOut = $vCustomResolution['customFieldConfigVersion'];
             $vUnitResolved = $this->unitService->resolveVariantUnitConfig(
                 array_merge($v, [
                     'baseUnitId' => $vUnit,
@@ -1171,6 +1195,8 @@ class ProductController extends Controller
                 'reorderLevel' => (int) ($v['reorder_level'] ?? $v['reorderLevel'] ?? $productReorderLevel),
                 'quantitySlabs' => $v['quantitySlabs'] ?? $v['quantity_slabs'] ?? $quantitySlabs,
                 'attributeValues' => $vAttrs,
+                'customFields' => $vCustomFieldsOut,
+                'customFieldConfigVersion' => $vCustomConfigVersionOut,
                 'status' => 'ACTIVE',
                 'createdAt' => $now,
                 'updatedAt' => $now,
@@ -1430,7 +1456,9 @@ class ProductController extends Controller
             'brandId' => ['nullable', 'string'],
             'category' => ['nullable', 'string'],
             'categoryId' => ['nullable', 'string'],
+            'category_id' => ['nullable', 'string'],
             'subcategoryId' => ['nullable', 'string'],
+            'subcategory_id' => ['nullable', 'string'],
             'description' => ['nullable', 'string', 'max:1000'],
             'product_image' => ['nullable', 'string'],
             'productImage' => ['nullable', 'string'],
@@ -1447,7 +1475,8 @@ class ProductController extends Controller
         ]);
 
         $payload = json_decode($prodRow->payload, true) ?: [];
-        $fields = $payload['fields'] ?? [];
+        $rawFields = is_array($payload['fields'] ?? null) ? $payload['fields'] : [];
+        $fields = \App\Http\Controllers\Api\V1\SyncController::decodeFields($rawFields);
         $now = now();
         $nowIso = $now->toISOString();
 
@@ -1458,17 +1487,117 @@ class ProductController extends Controller
         if ($request->has('product_code') || $request->has('productCode')) {
             $fields['productCode'] = trim((string) ($request->input('product_code') ?? $request->input('productCode')));
         }
-        if ($request->has('brand') || $request->has('brandId')) {
-            $fields['brand'] = $request->input('brand') ?? ($fields['brand'] ?? null);
-            $fields['brandId'] = $request->input('brandId') ?? ($fields['brandId'] ?? null);
+        $previousCategoryId = trim((string) ($fields['categoryId'] ?? $fields['category_id'] ?? ''));
+        $previousSubcategoryId = trim((string) ($fields['subcategoryId'] ?? $fields['subcategory_id'] ?? ''));
+        $previousBrandId = trim((string) ($fields['brandId'] ?? $fields['brand_id'] ?? ''));
+        $hasBrandInput = $request->has('brand') || $request->has('brandId') || $request->has('brand_id');
+        if ($hasBrandInput) {
+            if ($request->has('brand')) {
+                $fields['brand'] = $request->input('brand');
+            }
+            if ($request->has('brandId') || $request->has('brand_id')) {
+                $rawBrandId = $request->input('brandId') ?? $request->input('brand_id');
+                $cleanBrandId = is_string($rawBrandId) ? trim($rawBrandId) : null;
+                $fields['brandId'] = ($cleanBrandId !== null && $cleanBrandId !== '') ? $cleanBrandId : null;
+                unset($fields['brand_id']);
+                if ($cleanBrandId === null || $cleanBrandId === '') {
+                    $fields['brand'] = $request->has('brand') ? $request->input('brand') : null;
+                }
+            }
         }
-        if ($request->has('category') || $request->has('categoryId') || $request->has('category_id')) {
+        $hasCategoryInput = $request->has('category') || $request->has('categoryId') || $request->has('category_id');
+        if ($hasCategoryInput) {
             $fields['category'] = $request->input('category') ?? ($fields['category'] ?? null);
-            $fields['categoryId'] = $request->input('categoryId') ?? $request->input('category_id') ?? ($fields['categoryId'] ?? null);
+            if ($request->has('categoryId') || $request->has('category_id')) {
+                $fields['categoryId'] = $request->input('categoryId') ?? $request->input('category_id');
+                unset($fields['category_id']);
+            }
         }
-        if ($request->has('subcategoryId') || $request->has('subcategory')) {
-            $fields['subcategoryId'] = $request->input('subcategoryId') ?? ($fields['subcategoryId'] ?? null);
-            $fields['subcategory'] = $request->input('subcategory') ?? ($fields['subcategory'] ?? null);
+        $newCategoryId = trim((string) ($fields['categoryId'] ?? $fields['category_id'] ?? ''));
+        $categoryChanged = ($request->has('categoryId') || $request->has('category_id'))
+            && $newCategoryId !== $previousCategoryId;
+
+        $hasSubcategoryInput = $request->has('subcategoryId') || $request->has('subcategory_id') || $request->has('subcategory');
+        if ($request->has('subcategoryId') || $request->has('subcategory_id')) {
+            $rawSubcatId = $request->input('subcategory_id') ?? $request->input('subcategoryId');
+            $cleanSubcatId = is_string($rawSubcatId) ? trim($rawSubcatId) : null;
+            if ($cleanSubcatId === null || $cleanSubcatId === '') {
+                $fields['subcategoryId'] = null;
+                $fields['subcategory'] = null;
+            } else {
+                $fields['subcategoryId'] = $cleanSubcatId;
+            }
+            unset($fields['subcategory_id']);
+        }
+        if ($request->has('subcategory') && trim((string) ($request->input('subcategory') ?? '')) !== '') {
+            $fields['subcategory'] = $request->input('subcategory');
+        } elseif ($request->has('subcategory') && ($request->input('subcategory') === null || trim((string) $request->input('subcategory')) === '')) {
+            $fields['subcategory'] = null;
+        }
+
+        $classificationValidator = app(\App\Services\ProductClassificationValidator::class);
+        if (
+            $categoryChanged
+            && ! ($request->has('subcategoryId') || $request->has('subcategory_id'))
+            && ! $classificationValidator->categoryHasActiveSubcategories((string) $prodRow->business_id, $newCategoryId)
+        ) {
+            $fields['subcategoryId'] = null;
+            $fields['subcategory'] = null;
+            unset($fields['subcategory_id']);
+        }
+
+        $effectiveCategoryForSubcat = trim((string) ($fields['categoryId'] ?? ''));
+        $effectiveSubcatForCheck = trim((string) ($fields['subcategoryId'] ?? ''));
+        $effectiveBrandForCheck = trim((string) ($fields['brandId'] ?? ''));
+        $subcategoryChanged = ($request->has('subcategoryId') || $request->has('subcategory_id'))
+            && $effectiveSubcatForCheck !== $previousSubcategoryId;
+        $brandChanged = ($request->has('brandId') || $request->has('brand_id'))
+            && $effectiveBrandForCheck !== $previousBrandId;
+        $explicitSubcatCleared = ($request->has('subcategoryId') || $request->has('subcategory_id'))
+            && $effectiveSubcatForCheck === '';
+        $classificationError = $classificationValidator->validate(
+            businessId: (string) $prodRow->business_id,
+            categoryId: $effectiveCategoryForSubcat !== '' ? $effectiveCategoryForSubcat : null,
+            subcategoryId: $effectiveSubcatForCheck !== '' ? $effectiveSubcatForCheck : null,
+            brandId: $effectiveBrandForCheck !== '' ? $effectiveBrandForCheck : null,
+            validateCategory: $categoryChanged,
+            validateSubcategory: $categoryChanged || $subcategoryChanged,
+            validateBrand: $brandChanged,
+            requireSubcategoryIfAvailable: $categoryChanged || $explicitSubcatCleared,
+        );
+        if ($classificationError !== null) {
+            return ApiResponse::error(
+                $classificationError['message'],
+                422,
+                $classificationError['errors'],
+                $classificationError['code']
+            );
+        }
+        if ($hasCategoryInput) {
+            if ($effectiveCategoryForSubcat === '') {
+                $fields['categoryId'] = null;
+                $fields['category'] = null;
+                $fields['categoryName'] = null;
+            } else {
+                $canonicalCategoryName = null;
+                if (Schema::hasTable('product_categories')) {
+                    $catRow = DB::table('product_categories')
+                        ->where('id', $effectiveCategoryForSubcat)
+                        ->where('is_deleted', 0)
+                        ->first(['name', 'payload']);
+                    if ($catRow) {
+                        $catPayload = json_decode((string) ($catRow->payload ?? ''), true) ?: [];
+                        $catFields = $catPayload['fields'] ?? [];
+                        $resolvedName = trim((string) ($catRow->name ?? $catFields['name'] ?? $catFields['categoryName'] ?? ''));
+                        if ($resolvedName !== '') {
+                            $canonicalCategoryName = $resolvedName;
+                        }
+                    }
+                }
+                $syncedCategoryLabel = $canonicalCategoryName ?? ($fields['category'] ?? null);
+                $fields['category'] = $syncedCategoryLabel;
+                $fields['categoryName'] = $syncedCategoryLabel;
+            }
         }
         if ($request->has('description')) {
             $fields['description'] = $request->input('description');
@@ -1501,18 +1630,24 @@ class ProductController extends Controller
             && isset($fields['attributeValues']['customAttributes'])
             && is_array($fields['attributeValues']['customAttributes']);
         $hasCategoryInput = $request->has('category_id') || $request->has('categoryId');
+        $hasSubcategoryInput = $request->has('subcategory_id') || $request->has('subcategoryId') || $request->has('subcategory');
 
         $effectiveBusinessId = (string) $prodRow->business_id;
         $effectiveCategoryId = trim((string) ($fields['categoryId'] ?? ''));
+        $effectiveSubcategoryId = trim((string) ($fields['subcategoryId'] ?? ''));
+        $effectiveSubcategoryIdOrNull = $effectiveSubcategoryId !== '' ? $effectiveSubcategoryId : null;
         $existingDynamicCustom = is_array($fields['customFields'] ?? null)
             ? $fields['customFields']
             : [];
         $fieldService = $this->productFieldConfigService();
         $hasDynamicDefs = $effectiveCategoryId !== ''
-            && ! empty($fieldService->resolveForBusinessCategory($effectiveBusinessId, $effectiveCategoryId, true)['fields']);
+            && ! empty($fieldService->resolveForBusinessCategory($effectiveBusinessId, $effectiveCategoryId, true, 'PRODUCT', $effectiveSubcategoryIdOrNull)['fields']);
+        $hasVariantDynamicDefs = $effectiveCategoryId !== ''
+            && ! empty($fieldService->resolveForBusinessCategory($effectiveBusinessId, $effectiveCategoryId, true, 'VARIANT', $effectiveSubcategoryIdOrNull)['fields']);
 
+        $classificationChanged = $categoryChanged || ($effectiveSubcategoryId !== $previousSubcategoryId);
         $shouldValidateDynamic = $hasExplicitCustom
-            || (($hasAttrInput || $hasCategoryInput) && ($hasDynamicDefs || ! empty($existingDynamicCustom)));
+            || (($hasAttrInput || $hasCategoryInput || $hasSubcategoryInput) && ($hasDynamicDefs || ! empty($existingDynamicCustom)));
 
         if ($shouldValidateDynamic) {
             $existingCustom = ! empty($existingDynamicCustom)
@@ -1520,23 +1655,35 @@ class ProductController extends Controller
                 : ($hasDynamicDefs && is_array($fields['attributeValues']['customAttributes'] ?? null)
                     ? $fields['attributeValues']['customAttributes']
                     : []);
-            $submittedCustom = $hasExplicitCustom
-                ? (array) ($request->input('custom_fields') ?? $request->input('customFields') ?? [])
-                : ($hasAttrInput && $hasDynamicDefs
-                    ? $fields['attributeValues']['customAttributes']
-                    : $existingCustom);
+            $targetProductDefs = $effectiveCategoryId !== ''
+                ? $fieldService->resolveForBusinessCategory($effectiveBusinessId, $effectiveCategoryId, false, 'PRODUCT', $effectiveSubcategoryIdOrNull)['fields']
+                : [];
+            $targetProductKeys = array_flip(array_map(static fn (array $d): string => (string) $d['field_key'], $targetProductDefs));
+            if ($hasExplicitCustom) {
+                $submittedCustom = (array) ($request->input('custom_fields') ?? $request->input('customFields') ?? []);
+            } elseif ($hasAttrInput && $hasDynamicDefs) {
+                $submittedCustom = $fields['attributeValues']['customAttributes'];
+            } elseif ($classificationChanged) {
+                $submittedCustom = array_intersect_key($existingCustom, $targetProductKeys);
+            } else {
+                $submittedCustom = $existingCustom;
+            }
             $validatedCustom = $fieldService->validateProductCustomFields(
                 businessId: $effectiveBusinessId,
                 categoryId: $effectiveCategoryId !== '' ? $effectiveCategoryId : null,
                 submittedValues: $submittedCustom,
-                existingValues: $existingCustom,
+                existingValues: $classificationChanged ? [] : $existingCustom,
                 isUpdate: true,
+                subcategoryId: $effectiveSubcategoryIdOrNull,
             );
             $fields['customFields'] = $validatedCustom['values'];
             $fields['customFieldConfigVersion'] = $validatedCustom['config_version'];
+            $attrMap = is_array($fields['attributeValues'] ?? null) ? $fields['attributeValues'] : [];
             if ($validatedCustom['has_definitions']) {
-                $attrMap = is_array($fields['attributeValues'] ?? null) ? $fields['attributeValues'] : [];
                 $attrMap['customAttributes'] = $validatedCustom['values'];
+                $fields['attributeValues'] = $attrMap;
+            } elseif ($classificationChanged || $hasExplicitCustom) {
+                unset($attrMap['customAttributes']);
                 $fields['attributeValues'] = $attrMap;
             }
         }
@@ -1581,7 +1728,25 @@ class ProductController extends Controller
         $businessId = (string) $prodRow->business_id;
         $userId = $user ? (string) $user->id : (string) ($prodRow->tenant_id ?? '');
 
-        DB::transaction(function () use ($id, $payload, $now, $nowIso, $fields, $request, $prodRow, $businessId, $userId): void {
+        DB::transaction(function () use (
+            $id,
+            $payload,
+            $now,
+            $nowIso,
+            $fields,
+            $request,
+            $prodRow,
+            $businessId,
+            $userId,
+            $fieldService,
+            $effectiveBusinessId,
+            $effectiveCategoryId,
+            $effectiveSubcategoryIdOrNull,
+            $hasVariantDynamicDefs,
+            $hasCategoryInput,
+            $hasSubcategoryInput,
+            $classificationChanged
+        ): void {
             $prodUpdate = [
                 'status' => $fields['status'] ?? 'ACTIVE',
                 'updated_at' => $now,
@@ -1733,6 +1898,31 @@ class ProductController extends Controller
                         if (isset($v['attributeValues']) || isset($v['attribute_values'])) {
                             $vFields['attributeValues'] = (array) ($v['attributeValues'] ?? $v['attribute_values']);
                         }
+                        $existingVarCustom = is_array($vFields['customFields'] ?? null)
+                            ? $vFields['customFields']
+                            : ($hasVariantDynamicDefs && is_array($vFields['attributeValues']['customAttributes'] ?? null)
+                                ? $vFields['attributeValues']['customAttributes']
+                                : []);
+                        $vAttrsForCustom = is_array($vFields['attributeValues'] ?? null) ? $vFields['attributeValues'] : [];
+                        $vCustomResolution = $this->resolveVariantCustomFieldsForSave(
+                            fieldService: $fieldService,
+                            businessId: $effectiveBusinessId,
+                            categoryId: $effectiveCategoryId,
+                            subcategoryId: $effectiveSubcategoryIdOrNull,
+                            variantInput: $v,
+                            variantAttrs: $vAttrsForCustom,
+                            existingVariantCustom: $existingVarCustom,
+                            isUpdate: true,
+                            variantIndex: $idx,
+                            hasVariantDynamicDefs: $hasVariantDynamicDefs,
+                            forceValidate: $hasCategoryInput || $hasSubcategoryInput || $classificationChanged,
+                            classificationChanged: $classificationChanged,
+                        );
+                        if ($vCustomResolution['validated']) {
+                            $vFields['customFields'] = $vCustomResolution['customFields'];
+                            $vFields['customFieldConfigVersion'] = $vCustomResolution['customFieldConfigVersion'];
+                            $vFields['attributeValues'] = $vCustomResolution['attributeValues'];
+                        }
                         foreach ([
                             'purchaseUnitId' => ['purchaseUnitId', 'purchase_unit_id'],
                             'purchaseConversionFactor' => ['purchaseConversionFactor', 'purchase_conversion_factor', 'purchaseUnitConversionFactor'],
@@ -1772,6 +1962,20 @@ class ProductController extends Controller
                         // New variant - INSERT
                         $variantId = 'VAR-'.strtoupper(Str::random(24));
                         $vAttrs = (array) ($v['attributeValues'] ?? $v['attribute_values'] ?? []);
+                        $vCustomResolution = $this->resolveVariantCustomFieldsForSave(
+                            fieldService: $fieldService,
+                            businessId: $effectiveBusinessId,
+                            categoryId: $effectiveCategoryId,
+                            subcategoryId: $effectiveSubcategoryIdOrNull,
+                            variantInput: $v,
+                            variantAttrs: $vAttrs,
+                            existingVariantCustom: [],
+                            isUpdate: false,
+                            variantIndex: $idx,
+                            hasVariantDynamicDefs: $hasVariantDynamicDefs,
+                            forceValidate: $hasVariantDynamicDefs,
+                        );
+                        $vAttrs = $vCustomResolution['attributeValues'];
                         $vName = trim((string) ($v['name'] ?? $v['variantName'] ?? $v['displayName'] ?? ''));
                         if ($vName === '') {
                             $parts = array_filter([
@@ -1826,6 +2030,8 @@ class ProductController extends Controller
                             'reorderLevel' => (int) ($v['reorderLevel'] ?? $v['reorder_level'] ?? ($fields['reorderLevel'] ?? 0)),
                             'quantitySlabs' => $vSlabs,
                             'attributeValues' => $vAttrs,
+                            'customFields' => $vCustomResolution['customFields'],
+                            'customFieldConfigVersion' => $vCustomResolution['customFieldConfigVersion'],
                             'status' => 'ACTIVE',
                             'createdAt' => $nowIso,
                             'updatedAt' => $nowIso,
@@ -1947,6 +2153,8 @@ class ProductController extends Controller
                 'isActive' => (($vFields['status'] ?? 'ACTIVE') === 'ACTIVE'),
                 'quantitySlabs' => $vFields['quantitySlabs'] ?? $vFields['quantity_slabs'] ?? ($fields['quantitySlabs'] ?? []),
                 'attributeValues' => ! empty($vAttrsMap) ? $vAttrsMap : (object) [],
+                'customFields' => ! empty($vFields['customFields']) ? $vFields['customFields'] : (object) [],
+                'customFieldConfigVersion' => (int) ($vFields['customFieldConfigVersion'] ?? 0),
             ];
         }
         $fields['variants'] = $assembledVariants;
@@ -2286,6 +2494,7 @@ class ProductController extends Controller
         // Categories
         $catRows = DB::table('product_categories')
             ->where('is_deleted', 0)
+            ->whereIn('status', ['active', 'ACTIVE'])
             ->get();
         $categories = [];
         $categoryTypeMappings = DB::table('business_type_category')->get(['category_id', 'business_type_id']);
@@ -2309,14 +2518,20 @@ class ProductController extends Controller
                 continue;
             }
 
-            $visibleCategoryIds[$categoryId] = true;
             $p = json_decode($cRow->payload, true) ?: [];
             $f = $p['fields'] ?? [];
+            $rowStatus = strtoupper((string) ($cRow->status ?? 'ACTIVE'));
+            $fieldStatus = isset($f['status']) ? strtoupper((string) $f['status']) : null;
+            if ($rowStatus !== 'ACTIVE' || ($fieldStatus !== null && $fieldStatus !== 'ACTIVE')) {
+                continue;
+            }
+
+            $visibleCategoryIds[$categoryId] = true;
             $categories[] = [
                 'id' => $categoryId,
                 'name' => (string) ($cRow->name ?? $f['name'] ?? $categoryId),
                 'code' => $f['code'] ?? null,
-                'status' => $f['status'] ?? 'ACTIVE',
+                'status' => $fieldStatus ?? $rowStatus,
             ];
         }
 
@@ -2360,10 +2575,15 @@ class ProductController extends Controller
 
             $p = json_decode($brandRow->payload, true) ?: [];
             $f = $p['fields'] ?? [];
+            $rowStatus = strtoupper((string) ($brandRow->status ?? 'ACTIVE'));
+            $fieldStatus = isset($f['status']) ? strtoupper((string) $f['status']) : null;
+            if ($rowStatus !== 'ACTIVE' || ($fieldStatus !== null && $fieldStatus !== 'ACTIVE')) {
+                continue;
+            }
             $brands[] = [
                 'id' => $brandId,
                 'name' => (string) ($brandRow->name ?? $f['name'] ?? $brandId),
-                'status' => $brandRow->status ?? $f['status'] ?? 'ACTIVE',
+                'status' => $fieldStatus ?? $rowStatus,
             ];
         }
 
@@ -2373,6 +2593,10 @@ class ProductController extends Controller
             ->get();
         $subcategories = [];
         foreach ($subcatRows as $scRow) {
+            $subcatBusinessId = (string) ($scRow->business_id ?? '');
+            if ($subcatBusinessId !== '' && $subcatBusinessId !== $businessId) {
+                continue;
+            }
             $categoryId = (string) ($scRow->category_id ?? '');
             if ($categoryId === '' || ! isset($visibleCategoryIds[$categoryId])) {
                 continue;
@@ -2380,11 +2604,16 @@ class ProductController extends Controller
 
             $p = json_decode($scRow->payload, true) ?: [];
             $f = $p['fields'] ?? [];
+            $rowStatus = strtoupper((string) ($scRow->status ?? 'ACTIVE'));
+            $fieldStatus = isset($f['status']) ? strtoupper((string) $f['status']) : null;
+            if ($rowStatus !== 'ACTIVE' || ($fieldStatus !== null && $fieldStatus !== 'ACTIVE')) {
+                continue;
+            }
             $subcategories[] = [
                 'id' => (string) $scRow->id,
                 'categoryId' => $categoryId,
                 'name' => (string) ($scRow->name ?? $f['name'] ?? $scRow->id),
-                'status' => $f['status'] ?? 'ACTIVE',
+                'status' => $fieldStatus ?? $rowStatus,
             ];
         }
 
@@ -2895,6 +3124,99 @@ class ProductController extends Controller
     private function productFieldConfigService(): ProductFieldConfigService
     {
         return app(ProductFieldConfigService::class);
+    }
+
+    /**
+     * Validate and resolve variant custom fields while preserving legacy attributeValues when no definitions apply.
+     *
+     * @param  array<string, mixed>  $variantInput
+     * @param  array<string, mixed>  $variantAttrs
+     * @param  array<string, mixed>  $existingVariantCustom
+     * @return array{validated: bool, customFields: array<string, mixed>, customFieldConfigVersion: int, attributeValues: array<string, mixed>}
+     */
+    private function resolveVariantCustomFieldsForSave(
+        ProductFieldConfigService $fieldService,
+        string $businessId,
+        string $categoryId,
+        ?string $subcategoryId,
+        array $variantInput,
+        array $variantAttrs,
+        array $existingVariantCustom,
+        bool $isUpdate,
+        int $variantIndex,
+        bool $hasVariantDynamicDefs,
+        bool $forceValidate = false,
+        bool $classificationChanged = false,
+    ): array {
+        $hasExplicitCustom = array_key_exists('custom_fields', $variantInput)
+            || array_key_exists('customFields', $variantInput);
+        $hasAttrCustom = isset($variantAttrs['customAttributes'])
+            && is_array($variantAttrs['customAttributes']);
+
+        $shouldValidate = $hasExplicitCustom
+            || $forceValidate
+            || (($hasAttrCustom || ! empty($existingVariantCustom)) && ($hasVariantDynamicDefs || ! empty($existingVariantCustom)));
+
+        if (! $shouldValidate) {
+            return [
+                'validated' => false,
+                'customFields' => $existingVariantCustom,
+                'customFieldConfigVersion' => $fieldService->getEffectiveConfigVersion(
+                    $businessId,
+                    'VARIANT',
+                    $categoryId,
+                    $subcategoryId
+                ),
+                'attributeValues' => $variantAttrs,
+            ];
+        }
+
+        $targetVarDefs = $categoryId !== ''
+            ? $fieldService->resolveForBusinessCategory($businessId, $categoryId, false, 'VARIANT', $subcategoryId)['fields']
+            : [];
+        $targetVarKeys = array_flip(array_map(static fn (array $d): string => (string) $d['field_key'], $targetVarDefs));
+
+        if ($hasExplicitCustom) {
+            $submitted = (array) ($variantInput['custom_fields'] ?? $variantInput['customFields'] ?? []);
+        } elseif ($hasAttrCustom && $hasVariantDynamicDefs) {
+            $submitted = $variantAttrs['customAttributes'];
+        } elseif ($classificationChanged) {
+            $submitted = array_intersect_key($existingVariantCustom, $targetVarKeys);
+        } else {
+            $submitted = $isUpdate ? $existingVariantCustom : [];
+        }
+
+        try {
+            $validated = $fieldService->validateEntityCustomFields(
+                businessId: $businessId,
+                entityType: 'VARIANT',
+                categoryId: $categoryId !== '' ? $categoryId : null,
+                subcategoryId: $subcategoryId,
+                submittedValues: $submitted,
+                existingValues: $classificationChanged ? [] : $existingVariantCustom,
+                isUpdate: $isUpdate,
+            );
+        } catch (ValidationException $e) {
+            $remapped = [];
+            foreach ($e->errors() as $errKey => $messages) {
+                $remapped["variants.{$variantIndex}.{$errKey}"] = $messages;
+            }
+            throw ValidationException::withMessages($remapped);
+        }
+
+        $nextAttrs = $variantAttrs;
+        if ($validated['has_definitions'] && ! empty($validated['values'])) {
+            $nextAttrs['customAttributes'] = $validated['values'];
+        } elseif ($classificationChanged || $hasExplicitCustom) {
+            unset($nextAttrs['customAttributes']);
+        }
+
+        return [
+            'validated' => true,
+            'customFields' => $validated['values'],
+            'customFieldConfigVersion' => $validated['config_version'],
+            'attributeValues' => $nextAttrs,
+        ];
     }
 
     /**

@@ -16,6 +16,15 @@ class BusinessCatalogueIdentifierCompatibility
     {
         return match ($businessSubtypeId) {
             'PAINTS', 'BST-PAINTS' => ['PAINTS', 'BST-PAINTS'],
+            'CONSTRUCTION_HARDWARE',
+            'CONSTRUCTION-HARDWARE',
+            'BST-CONSTRUCTION-HARDWARE',
+            'BST-CONSTRUCTION_HARDWARE' => [
+                'BST-CONSTRUCTION-HARDWARE',
+                'BST-CONSTRUCTION_HARDWARE',
+                'CONSTRUCTION_HARDWARE',
+                'CONSTRUCTION-HARDWARE',
+            ],
             default => [$businessSubtypeId],
         };
     }

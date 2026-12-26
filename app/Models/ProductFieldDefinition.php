@@ -8,7 +8,16 @@ class ProductFieldDefinition extends Model
 {
     public const GLOBAL_SCOPE_KEY = '__GLOBAL__';
 
+    public const CATEGORY_SCOPE_KEY = '__CATEGORY__';
+
     public const ENTITY_PRODUCT = 'PRODUCT';
+
+    public const ENTITY_VARIANT = 'VARIANT';
+
+    public const SUPPORTED_ENTITY_TYPES = [
+        self::ENTITY_PRODUCT,
+        self::ENTITY_VARIANT,
+    ];
 
     public const TYPE_TEXT = 'TEXT';
 
@@ -46,6 +55,8 @@ class ProductFieldDefinition extends Model
         'scope_key',
         'entity_type',
         'category_id',
+        'subcategory_id',
+        'subcategory_scope_key',
         'field_key',
         'field_label',
         'field_type',
@@ -77,6 +88,13 @@ class ProductFieldDefinition extends Model
         return $trimmed === '' ? self::GLOBAL_SCOPE_KEY : $trimmed;
     }
 
+    public static function subcategoryScopeKeyFor(?string $subcategoryId): string
+    {
+        $trimmed = $subcategoryId !== null ? trim($subcategoryId) : '';
+
+        return $trimmed === '' ? self::CATEGORY_SCOPE_KEY : $trimmed;
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -88,6 +106,7 @@ class ProductFieldDefinition extends Model
             'scope_type' => $this->business_id !== null && $this->business_id !== '' ? 'BUSINESS' : 'GLOBAL',
             'entity_type' => (string) $this->entity_type,
             'category_id' => (string) $this->category_id,
+            'subcategory_id' => $this->subcategory_id !== null && $this->subcategory_id !== '' ? (string) $this->subcategory_id : null,
             'field_key' => (string) $this->field_key,
             'field_label' => (string) $this->field_label,
             'field_type' => (string) $this->field_type,

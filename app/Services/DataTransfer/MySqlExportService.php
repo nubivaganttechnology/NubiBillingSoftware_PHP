@@ -96,7 +96,8 @@ class MySqlExportService
         $includeSystem = (bool) ($options['include_system_tables'] ?? true);
         $includeStaffBusiness = (bool) ($options['include_staff_business'] ?? false);
         $includeSchema = (bool) ($options['include_schema'] ?? true);
-        $redactSecrets = (bool) ($options['redact_secrets'] ?? true);
+        // Secret redaction is mandatory and cannot be disabled by caller options.
+        $redactSecrets = true;
         $sqlMode = strtoupper((string) ($options['sql_mode'] ?? 'UPSERT')); // UPSERT | REPLACE | INSERT_IGNORE
 
         $tables = $this->scopeResolver->discoverTables($scope, $includeGlobal, $includeSystem);
