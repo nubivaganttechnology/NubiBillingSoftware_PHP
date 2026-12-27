@@ -3,17 +3,22 @@
 namespace Tests\Feature\Email;
 
 use App\Mail\ComplaintTicketRaisedMail;
+use App\Models\EmailDeliveryEvent;
+use App\Models\EmailImapProcessedMessage;
 use App\Models\EmailMailbox;
 use App\Models\EmailMessage;
 use App\Models\EmailOtp;
+use App\Models\EmailRecipient;
 use App\Models\TermsAndCondition;
 use App\Models\User;
 use App\Models\UserDocument;
+use App\Services\Email\BounceCorrelationService;
 use App\Services\Email\Contracts\ImapClientInterface;
 use App\Services\Email\EmailManagerService;
 use App\Services\Email\EmailSentArchiveService;
 use App\Services\Email\Imap\ImapOperationException;
 use App\Services\Email\ImapSyncService;
+use App\Services\Email\MimeDsnParser;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Cache;
@@ -353,5 +358,121 @@ class Phase64ReleaseAcceptanceTest extends TestCase
         $res = app(EmailManagerService::class)->retryMessage($msg, true);
         $this->assertFalse($res['accepted']);
         $this->assertSame('MANUAL_RETRY_DISABLED', $res['outcome']);
+    }
+
+    public function test_sent_message_relay_queue_id_does_not_overwrite_rfc_message_id_and_preserves_dsn_correlation(): void
+    {
+        config([
+            'mail.monitoring.sent_archive_enabled' => false,
+            'mail.monitoring.imap.trusted_authserv_ids' => [],
+        ]);
+
+        $sentMessage = Mockery::mock(\Illuminate\Mail\SentMessage::class);
+        $sentMessage->shouldReceive('getMessageId')->andReturn('7a40157e0085');
+
+        $capturedHeaderMessageId = null;
+        $capturedHeaderTrackingId = null;
+
+        $pending = Mockery::mock();
+        $pending->shouldReceive('send')->once()->andReturnUsing(function ($mailable) use ($sentMessage, &$capturedHeaderMessageId, &$capturedHeaderTrackingId) {
+            $symfonyEmail = new \Symfony\Component\Mime\Email();
+            $symfonyEmail->from('info@test.example')->to('customer@test.example')->subject('Bill')->text('Body');
+            foreach ($mailable->callbacks as $callback) {
+                $callback($symfonyEmail);
+            }
+            $capturedHeaderMessageId = trim((string) $symfonyEmail->getHeaders()->get('Message-ID')?->getBodyAsString(), " <>\t\r\n");
+            $capturedHeaderTrackingId = (string) $symfonyEmail->getHeaders()->get('X-NubiBill-Tracking-Id')?->getBodyAsString();
+
+            return $sentMessage;
+        });
+
+        $mailer = Mockery::mock();
+        $mailer->shouldReceive('to')->once()->with(['customer@test.example'])->andReturn($pending);
+        Mail::shouldReceive('mailer')->once()->with('info')->andReturn($mailer);
+
+        $res = app(EmailManagerService::class)->send(
+            'info',
+            'customer@test.example',
+            new ComplaintTicketRaisedMail('CMP-QID', 'Bill', 'GEN', 'LOW', 'Body'),
+            ['category' => 'SUBSCRIPTION_BILL']
+        );
+
+        $this->assertTrue($res['accepted']);
+        $this->assertSame(EmailMessage::SMTP_ACCEPTED, $res['outcome']);
+
+        $expectedRfcMessageId = "{$res['tracking_id']}@test.example";
+        $this->assertSame($res['tracking_id'], $capturedHeaderTrackingId);
+        $this->assertSame($expectedRfcMessageId, $capturedHeaderMessageId);
+        $this->assertSame($expectedRfcMessageId, $res['message_id']);
+        $this->assertNotSame('7a40157e0085', $res['message_id']);
+
+        $msg = EmailMessage::query()->findOrFail($res['email_message_id']);
+        $this->assertSame($expectedRfcMessageId, $msg->message_id);
+        $this->assertNotSame('7a40157e0085', $msg->message_id);
+
+        $acceptedEvent = EmailDeliveryEvent::query()
+            ->where('email_message_id', $msg->id)
+            ->where('event_type', 'SMTP_ACCEPTED')
+            ->firstOrFail();
+        $this->assertSame($expectedRfcMessageId, $acceptedEvent->metadata['message_id'] ?? null);
+
+        $correlator = app(BounceCorrelationService::class);
+        $recipient = EmailRecipient::query()->where('email_message_id', $msg->id)->firstOrFail();
+
+        // Matching tracking ID + preserved RFC Message-ID, but unverified auth -> BOUNCE_UNVERIFIED (no status mutation)
+        $unverified = $correlator->correlateAndApply('info', 200, 1, [
+            'is_dsn' => true,
+            'is_structured_dsn' => true,
+            'classification' => 'DSN_PERMANENT',
+            'inbound_message_id' => 'dsn-1@relay.test',
+            'original_message_id' => $expectedRfcMessageId,
+            'tracking_id' => $res['tracking_id'],
+            'auth_status' => MimeDsnParser::AUTH_UNVERIFIED,
+            'authserv_id' => null,
+            'reports' => [[
+                'action' => 'failed',
+                'status' => '5.1.1',
+                'final_recipient' => 'customer@test.example',
+                'original_recipient' => null,
+                'remote_mta' => 'mx.recipient.test',
+                'diagnostic_code' => '550 5.1.1 User unknown',
+                'severity' => 'PERMANENT',
+            ]],
+        ]);
+        $this->assertSame(EmailImapProcessedMessage::CORR_UNVERIFIED, $unverified['correlation_status']);
+        $this->assertSame(EmailRecipient::STATUS_SMTP_ACCEPTED, $recipient->fresh()->delivery_status);
+        $this->assertSame(EmailMessage::DELIVERY_SMTP_ACCEPTED, $msg->fresh()->overall_delivery_status);
+        $this->assertDatabaseHas('email_delivery_events', [
+            'email_message_id' => $msg->id,
+            'event_type' => 'BOUNCE_UNVERIFIED',
+        ]);
+
+        // Matching tracking ID + contradictory original Message-ID (bare relay queue ID) -> BOUNCE_CONFLICT (no status mutation)
+        $conflict = $correlator->correlateAndApply('info', 200, 2, [
+            'is_dsn' => true,
+            'is_structured_dsn' => true,
+            'classification' => 'DSN_PERMANENT',
+            'inbound_message_id' => 'dsn-2@relay.test',
+            'original_message_id' => '7a40157e0085',
+            'tracking_id' => $res['tracking_id'],
+            'auth_status' => MimeDsnParser::AUTH_UNVERIFIED,
+            'authserv_id' => null,
+            'reports' => [[
+                'action' => 'failed',
+                'status' => '5.1.1',
+                'final_recipient' => 'customer@test.example',
+                'original_recipient' => null,
+                'remote_mta' => 'mx.recipient.test',
+                'diagnostic_code' => '550 5.1.1 User unknown',
+                'severity' => 'PERMANENT',
+            ]],
+        ]);
+        $this->assertSame(EmailImapProcessedMessage::CORR_AMBIGUOUS, $conflict['correlation_status']);
+        $this->assertSame(EmailRecipient::STATUS_SMTP_ACCEPTED, $recipient->fresh()->delivery_status);
+        $this->assertSame(EmailMessage::DELIVERY_SMTP_ACCEPTED, $msg->fresh()->overall_delivery_status);
+        $this->assertDatabaseHas('email_delivery_events', [
+            'email_message_id' => $msg->id,
+            'event_type' => 'BOUNCE_CONFLICT',
+        ]);
     }
 }

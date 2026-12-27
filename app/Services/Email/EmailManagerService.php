@@ -550,10 +550,9 @@ class EmailManagerService
         $isFakeMailer = $mailRoot instanceof \Illuminate\Support\Testing\Fakes\MailFake && ! ($mailRoot instanceof \Mockery\MockInterface);
         $actualResponseCode = null;
         if ($sent instanceof SentMessage) {
-            $sentMsgId = EmailSanitizer::normalizeMessageId($sent->getMessageId());
-            if ($sentMsgId !== null) {
-                $capturedMessageId = $sentMsgId;
-            }
+            // Preserve the generated/captured outgoing RFC Message-ID header.
+            // Symfony's SentMessage::getMessageId() can return a bare SMTP relay queue ID (e.g. 7a40157e0085)
+            // instead of the RFC Message-ID required for DSN bounce correlation.
 
             if (method_exists($sent, 'getSymfonySentMessage')) {
                 try {
