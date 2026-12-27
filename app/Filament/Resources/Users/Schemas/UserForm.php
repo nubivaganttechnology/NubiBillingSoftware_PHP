@@ -2,6 +2,7 @@
 
 namespace App\Filament\Resources\Users\Schemas;
 
+use App\Services\PasswordSecurityService;
 use Filament\Forms\Components\DateTimePicker;
 use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
@@ -28,7 +29,13 @@ class UserForm
                 TextInput::make('photo_path'),
                 TextInput::make('password')
                     ->password()
-                    ->required(),
+                    ->revealable()
+                    ->required(fn (string $operation): bool => $operation === 'create')
+                    ->dehydrated(fn (?string $state): bool => filled($state))
+                    ->afterStateHydrated(static function (TextInput $component): void {
+                        $component->state(null);
+                    })
+                    ->dehydrateStateUsing(static fn (string $state): string => app(PasswordSecurityService::class)->hash($state)),
                 TextInput::make('status')
                     ->required()
                     ->default('INACTIVE'),

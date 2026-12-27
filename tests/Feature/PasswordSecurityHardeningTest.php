@@ -2,18 +2,25 @@
 
 namespace Tests\Feature;
 
+use App\Auth\PepperedEloquentUserProvider;
+use App\Filament\Resources\Users\Pages\CreateUser;
+use App\Filament\Resources\Users\Pages\EditUser;
 use App\Models\EmailOtp;
 use App\Models\TermsAndCondition;
 use App\Models\User;
 use App\Services\PasswordSecurityService;
+use Filament\Auth\Pages\Login as FilamentLogin;
+use Filament\Facades\Filament;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use Livewire\Livewire;
 use RuntimeException;
 use Tests\TestCase;
 
@@ -512,5 +519,284 @@ class PasswordSecurityHardeningTest extends TestCase
             $this->assertTrue($upgradeCheck['verified']);
             $this->assertTrue($upgradeCheck['needs_rehash']);
         }
+    }
+
+    public function test_custom_auth_provider_validates_peppered_rotated_and_legacy_passwords_with_lazy_rehash(): void
+    {
+        $service = app(PasswordSecurityService::class);
+        $provider = Auth::guard('web')->getProvider();
+        $this->assertInstanceOf(PepperedEloquentUserProvider::class, $provider);
+
+        // 1. Active peppered password
+        $activeUser = new User;
+        $activeUser->forceFill([
+            'name' => 'Active Pepper User',
+            'email' => 'provider-active@example.com',
+            'phone' => '9876543220',
+            'password' => $service->hash('ActiveProvider1!'),
+            'role' => 'USER',
+            'status' => 'ACTIVE',
+            'email_verified_at' => now(),
+            'activated_at' => now(),
+        ]);
+        $activeUser->save();
+        $activeOriginalHash = $activeUser->password;
+
+        $this->assertFalse(Auth::guard('web')->attempt([
+            'email' => 'provider-active@example.com',
+            'password' => 'WrongPass1!',
+        ]));
+        $this->assertTrue(Auth::guard('web')->attempt([
+            'email' => 'provider-active@example.com',
+            'password' => 'ActiveProvider1!',
+        ]));
+        $activeUser->refresh();
+        $this->assertSame($activeOriginalHash, $activeUser->password);
+        Auth::guard('web')->logout();
+
+        // Calling rehashPasswordIfRequired with invalid credentials and force=false must NOT corrupt password
+        $provider->rehashPasswordIfRequired($activeUser, ['password' => 'WrongPass1!'], false);
+        $activeUser->refresh();
+        $this->assertSame($activeOriginalHash, $activeUser->password);
+
+        // 2. Rotated previous pepper lazily upgrades to active pepper on Auth::attempt
+        config(['security.password.pepper' => 'old-provider-pepper-v1']);
+        $rotatedHash = $service->hash('RotatedProvider1!');
+        $rotatedUser = new User;
+        $rotatedUser->forceFill([
+            'name' => 'Rotated Provider User',
+            'email' => 'provider-rotated@example.com',
+            'phone' => '9876543221',
+            'password' => $rotatedHash,
+            'role' => 'USER',
+            'status' => 'ACTIVE',
+            'email_verified_at' => now(),
+            'activated_at' => now(),
+        ]);
+        $rotatedUser->save();
+
+        config([
+            'security.password.pepper' => 'new-provider-pepper-v2',
+            'security.password.previous_peppers' => ['old-provider-pepper-v1'],
+        ]);
+
+        $this->assertTrue(Auth::guard('web')->attempt([
+            'email' => 'provider-rotated@example.com',
+            'password' => 'RotatedProvider1!',
+        ]));
+        Auth::guard('web')->logout();
+
+        $rotatedUser->refresh();
+        $this->assertNotSame($rotatedHash, $rotatedUser->password);
+        config(['security.password.previous_peppers' => []]);
+        $this->assertTrue($service->verify('RotatedProvider1!', $rotatedUser->password));
+        $this->assertFalse(Hash::check('RotatedProvider1!', $rotatedUser->password));
+
+        // 3. Legacy unpeppered password lazily upgrades to active pepper on Auth::attempt
+        $legacyHash = Hash::make('LegacyProvider1!');
+        $legacyUser = new User;
+        $legacyUser->forceFill([
+            'name' => 'Legacy Provider User',
+            'email' => 'provider-legacy@example.com',
+            'phone' => '9876543222',
+            'password' => $legacyHash,
+            'role' => 'USER',
+            'status' => 'ACTIVE',
+            'email_verified_at' => now(),
+            'activated_at' => now(),
+        ]);
+        $legacyUser->save();
+
+        $this->assertTrue(Auth::guard('web')->attempt([
+            'email' => 'provider-legacy@example.com',
+            'password' => 'LegacyProvider1!',
+        ]));
+        Auth::guard('web')->logout();
+
+        $legacyUser->refresh();
+        $this->assertNotSame($legacyHash, $legacyUser->password);
+        $this->assertFalse(Hash::check('LegacyProvider1!', $legacyUser->password));
+        $this->assertTrue($service->verify('LegacyProvider1!', $legacyUser->password));
+    }
+
+    public function test_filament_login_and_user_crud_use_peppered_passwords_without_double_hashing(): void
+    {
+        $service = app(PasswordSecurityService::class);
+        Filament::setCurrentPanel(Filament::getPanel('admin'));
+
+        // 1. Existing peppered admin logs into Filament
+        $admin = new User;
+        $admin->forceFill([
+            'name' => 'Filament Admin',
+            'email' => 'filament-admin@example.com',
+            'phone' => '9876543230',
+            'password' => $service->hash('FilamentAdmin1!'),
+            'role' => 'SUPER_ADMIN',
+            'status' => 'ACTIVE',
+            'email_verified_at' => now(),
+            'activated_at' => now(),
+        ]);
+        $admin->save();
+
+        Livewire::test(FilamentLogin::class)
+            ->fillForm([
+                'email' => 'filament-admin@example.com',
+                'password' => 'FilamentAdmin1!',
+            ])
+            ->call('authenticate')
+            ->assertHasNoFormErrors();
+
+        $this->assertAuthenticatedAs($admin);
+        Auth::guard('web')->logout();
+
+        // 2. Legacy unpeppered admin logs into Filament and gets lazily rehashed
+        $legacyHash = Hash::make('LegacyAdmin1!');
+        $legacyAdmin = new User;
+        $legacyAdmin->forceFill([
+            'name' => 'Legacy Filament Admin',
+            'email' => 'filament-legacy@example.com',
+            'phone' => '9876543231',
+            'password' => $legacyHash,
+            'role' => 'SUPER_ADMIN',
+            'status' => 'ACTIVE',
+            'email_verified_at' => now(),
+            'activated_at' => now(),
+        ]);
+        $legacyAdmin->save();
+
+        Livewire::test(FilamentLogin::class)
+            ->fillForm([
+                'email' => 'filament-legacy@example.com',
+                'password' => 'LegacyAdmin1!',
+            ])
+            ->call('authenticate')
+            ->assertHasNoFormErrors();
+
+        $this->assertAuthenticatedAs($legacyAdmin);
+        $legacyAdmin->refresh();
+        $this->assertNotSame($legacyHash, $legacyAdmin->password);
+        $this->assertFalse(Hash::check('LegacyAdmin1!', $legacyAdmin->password));
+        $this->assertTrue($service->verify('LegacyAdmin1!', $legacyAdmin->password));
+        Auth::guard('web')->logout();
+
+        // 3. Pepper rotation works through Filament login
+        config(['security.password.pepper' => 'filament-pepper-v1']);
+        $rotatedAdminHash = $service->hash('RotatedAdmin1!');
+        $rotatedAdmin = new User;
+        $rotatedAdmin->forceFill([
+            'name' => 'Rotated Filament Admin',
+            'email' => 'filament-rotated@example.com',
+            'phone' => '9876543232',
+            'password' => $rotatedAdminHash,
+            'role' => 'SUPER_ADMIN',
+            'status' => 'ACTIVE',
+            'email_verified_at' => now(),
+            'activated_at' => now(),
+        ]);
+        $rotatedAdmin->save();
+
+        config([
+            'security.password.pepper' => 'filament-pepper-v2',
+            'security.password.previous_peppers' => ['filament-pepper-v1'],
+        ]);
+
+        Livewire::test(FilamentLogin::class)
+            ->fillForm([
+                'email' => 'filament-rotated@example.com',
+                'password' => 'RotatedAdmin1!',
+            ])
+            ->call('authenticate')
+            ->assertHasNoFormErrors();
+
+        $rotatedAdmin->refresh();
+        $this->assertNotSame($rotatedAdminHash, $rotatedAdmin->password);
+        config(['security.password.previous_peppers' => []]);
+        $this->assertTrue($service->verify('RotatedAdmin1!', $rotatedAdmin->password));
+        Auth::guard('web')->logout();
+
+        // 4. Filament CreateUser hashes once with active pepper (no double-hash, no bypass)
+        Livewire::actingAs($admin)
+            ->test(CreateUser::class)
+            ->fillForm([
+                'name' => 'Filament Created User',
+                'email' => 'filament-created@example.com',
+                'phone' => '9876543233',
+                'password' => 'CreatedViaFilament1!',
+                'status' => 'ACTIVE',
+                'role' => 'ADMIN',
+                'email_verified_at' => now(),
+                'activated_at' => now(),
+                'version' => 1,
+                'is_deleted' => false,
+            ])
+            ->call('create')
+            ->assertHasNoFormErrors();
+
+        $created = User::where('email', 'filament-created@example.com')->firstOrFail();
+        $createdHash = $created->password;
+        $this->assertFalse(Hash::check('CreatedViaFilament1!', $createdHash));
+        $this->assertTrue($service->verify('CreatedViaFilament1!', $createdHash));
+
+        // Activate account (status/role are intentionally guarded outside $fillable) and verify API + Filament login
+        $created->forceFill([
+            'status' => 'ACTIVE',
+            'role' => 'ADMIN',
+            'activated_at' => now(),
+        ])->save();
+
+        $this->postJson('/api/v1/auth/login', [
+            'email' => 'filament-created@example.com',
+            'password' => 'CreatedViaFilament1!',
+        ])->assertOk();
+
+        // 5. Filament EditUser with blank password preserves existing hash intact
+        Livewire::actingAs($admin)
+            ->test(EditUser::class, ['record' => $created->getRouteKey()])
+            ->fillForm([
+                'name' => 'Filament Updated Name',
+            ])
+            ->call('save')
+            ->assertHasNoFormErrors();
+
+        $created->refresh();
+        $this->assertSame('Filament Updated Name', $created->name);
+        $this->assertSame($createdHash, $created->password);
+
+        // 6. Filament EditUser with a new password peppers it once and invalidates old password
+        Livewire::actingAs($admin)
+            ->test(EditUser::class, ['record' => $created->getRouteKey()])
+            ->fillForm([
+                'password' => 'EditedViaFilament2!',
+            ])
+            ->call('save')
+            ->assertHasNoFormErrors();
+
+        $created->refresh();
+        $this->assertNotSame($createdHash, $created->password);
+        $this->assertFalse(Hash::check('EditedViaFilament2!', $created->password));
+        $this->assertTrue($service->verify('EditedViaFilament2!', $created->password));
+
+        $this->postJson('/api/v1/auth/login', [
+            'email' => 'filament-created@example.com',
+            'password' => 'CreatedViaFilament1!',
+        ])->assertStatus(401);
+
+        $this->postJson('/api/v1/auth/login', [
+            'email' => 'filament-created@example.com',
+            'password' => 'EditedViaFilament2!',
+        ])->assertOk();
+
+        Auth::guard('web')->logout();
+
+        Livewire::test(FilamentLogin::class)
+            ->fillForm([
+                'email' => 'filament-created@example.com',
+                'password' => 'EditedViaFilament2!',
+            ])
+            ->call('authenticate')
+            ->assertHasNoFormErrors();
+
+        $this->assertAuthenticatedAs($created);
+        Auth::guard('web')->logout();
     }
 }

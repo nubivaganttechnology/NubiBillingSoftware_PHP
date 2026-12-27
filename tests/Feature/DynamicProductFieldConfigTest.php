@@ -1424,4 +1424,39 @@ class DynamicProductFieldConfigTest extends TestCase
 
         return $business;
     }
+
+    public function test_subcategory_migration_down_restores_original_unique_indexes(): void
+    {
+        $migration = require database_path('migrations/2026_12_20_000012_add_subcategory_to_product_field_definitions_tables.php');
+
+        $migration->down();
+
+        $this->assertFalse(Schema::hasColumn('product_field_definitions', 'subcategory_id'));
+        $this->assertFalse(Schema::hasColumn('product_field_definitions', 'subcategory_scope_key'));
+        $this->assertFalse(Schema::hasColumn('product_field_config_versions', 'subcategory_id'));
+        $this->assertFalse(Schema::hasColumn('product_field_config_versions', 'subcategory_scope_key'));
+
+        $pfdIndexes = array_map(
+            static fn ($row): string => (string) ($row->name ?? ''),
+            DB::select("PRAGMA index_list('product_field_definitions')")
+        );
+        $this->assertContains('pfd_scope_entity_cat_key_unique', $pfdIndexes);
+        $this->assertNotContains('pfd_scope_entity_cat_sub_key_unique', $pfdIndexes);
+        $this->assertNotContains('pfd_entity_cat_sub_enabled_order_idx', $pfdIndexes);
+
+        $pfcvIndexes = array_map(
+            static fn ($row): string => (string) ($row->name ?? ''),
+            DB::select("PRAGMA index_list('product_field_config_versions')")
+        );
+        $this->assertContains('pfcv_scope_entity_cat_unique', $pfcvIndexes);
+        $this->assertNotContains('pfcv_scope_entity_cat_sub_unique', $pfcvIndexes);
+
+        // Re-apply up() cleanly to confirm round-trip compatibility
+        $migration->up();
+
+        $this->assertTrue(Schema::hasColumn('product_field_definitions', 'subcategory_id'));
+        $this->assertTrue(Schema::hasColumn('product_field_definitions', 'subcategory_scope_key'));
+        $this->assertTrue(Schema::hasColumn('product_field_config_versions', 'subcategory_id'));
+        $this->assertTrue(Schema::hasColumn('product_field_config_versions', 'subcategory_scope_key'));
+    }
 }

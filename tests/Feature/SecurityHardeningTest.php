@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\AppRelease;
 use App\Models\User;
+use App\Providers\AppServiceProvider;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -356,5 +357,57 @@ class SecurityHardeningTest extends TestCase
             'password' => 'StrongPass123!',
             'turnstile_token' => 'good-token',
         ])->assertOk();
+    }
+
+    public function test_trusted_proxies_ignore_untrusted_forwarded_headers_by_default_and_disallow_wildcard(): void
+    {
+        $this->assertSame([], config('security.trusted_proxies'));
+
+        // Spoofing X-Forwarded-For from an untrusted/blocked IP must not bypass IP blocking or alter client IP
+        config(['security.blocked_ips' => ['198.51.100.77']]);
+        $this->withServerVariables(['REMOTE_ADDR' => '198.51.100.77'])
+            ->withHeaders([
+                'X-Forwarded-For' => '203.0.113.10',
+                'X-Forwarded-Host' => 'evil.example',
+                'X-Forwarded-Proto' => 'https',
+            ])
+            ->getJson('/api/v1/terms/current')
+            ->assertStatus(403)
+            ->assertJson(['code' => 'IP_BLOCKED']);
+
+        config(['security.blocked_ips' => []]);
+
+        // Wildcard * must be ignored even if placed in config
+        config(['security.trusted_proxies' => '*']);
+        AppServiceProvider::configureTrustedProxies();
+
+        $res = $this->withServerVariables(['REMOTE_ADDR' => '198.51.100.88'])
+            ->withHeaders([
+                'X-Forwarded-For' => '203.0.113.99',
+                'X-Forwarded-Host' => 'evil.example',
+            ])
+            ->get('/');
+        $res->assertOk();
+        $this->assertSame('198.51.100.88', request()->ip());
+        $this->assertNotSame('evil.example', request()->getHost());
+
+        // Explicit proxy IP trusts X-Forwarded-For only from that proxy IP
+        config(['security.trusted_proxies' => ['10.0.0.5']]);
+        AppServiceProvider::configureTrustedProxies();
+
+        $this->withServerVariables(['REMOTE_ADDR' => '10.0.0.5'])
+            ->withHeaders(['X-Forwarded-For' => '203.0.113.44'])
+            ->get('/')
+            ->assertOk();
+        $this->assertSame('203.0.113.44', request()->ip());
+
+        $this->withServerVariables(['REMOTE_ADDR' => '198.51.100.99'])
+            ->withHeaders(['X-Forwarded-For' => '203.0.113.44'])
+            ->get('/')
+            ->assertOk();
+        $this->assertSame('198.51.100.99', request()->ip());
+
+        config(['security.trusted_proxies' => []]);
+        AppServiceProvider::configureTrustedProxies();
     }
 }

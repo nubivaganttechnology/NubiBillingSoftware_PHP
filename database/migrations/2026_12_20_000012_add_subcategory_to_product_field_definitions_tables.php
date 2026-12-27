@@ -90,11 +90,26 @@ return new class extends Migration
                 if ($this->hasIndex('product_field_definitions', 'pfd_entity_cat_sub_enabled_order_idx')) {
                     $table->dropIndex('pfd_entity_cat_sub_enabled_order_idx');
                 }
+                if ($this->hasIndex('product_field_definitions', 'product_field_definitions_subcategory_scope_key_index')) {
+                    $table->dropIndex('product_field_definitions_subcategory_scope_key_index');
+                }
+                if ($this->hasIndex('product_field_definitions', 'product_field_definitions_subcategory_id_index')) {
+                    $table->dropIndex('product_field_definitions_subcategory_id_index');
+                }
                 if (Schema::hasColumn('product_field_definitions', 'subcategory_scope_key')) {
                     $table->dropColumn('subcategory_scope_key');
                 }
                 if (Schema::hasColumn('product_field_definitions', 'subcategory_id')) {
                     $table->dropColumn('subcategory_id');
+                }
+            });
+
+            Schema::table('product_field_definitions', function (Blueprint $table): void {
+                if (! $this->hasIndex('product_field_definitions', 'pfd_scope_entity_cat_key_unique')) {
+                    $table->unique(
+                        ['scope_key', 'entity_type', 'category_id', 'field_key'],
+                        'pfd_scope_entity_cat_key_unique'
+                    );
                 }
             });
         }
@@ -109,6 +124,15 @@ return new class extends Migration
                 }
                 if (Schema::hasColumn('product_field_config_versions', 'subcategory_id')) {
                     $table->dropColumn('subcategory_id');
+                }
+            });
+
+            Schema::table('product_field_config_versions', function (Blueprint $table): void {
+                if (! $this->hasIndex('product_field_config_versions', 'pfcv_scope_entity_cat_unique')) {
+                    $table->unique(
+                        ['scope_key', 'entity_type', 'category_id'],
+                        'pfcv_scope_entity_cat_unique'
+                    );
                 }
             });
         }

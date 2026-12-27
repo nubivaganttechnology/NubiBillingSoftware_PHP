@@ -2,9 +2,13 @@
 
 namespace App\Providers;
 
+use App\Auth\PepperedEloquentUserProvider;
+use App\Services\PasswordSecurityService;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Middleware\TrustProxies;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Str;
@@ -24,16 +28,15 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
-        $trustedProxies = config('security.trusted_proxies', '*');
-        if (is_string($trustedProxies) && trim($trustedProxies) !== '') {
-            TrustProxies::at(
-                str_contains($trustedProxies, ',')
-                    ? array_values(array_filter(array_map('trim', explode(',', $trustedProxies))))
-                    : trim($trustedProxies)
+        Auth::provider('peppered-eloquent', function ($app, array $config): PepperedEloquentUserProvider {
+            return new PepperedEloquentUserProvider(
+                $app['hash'],
+                $config['model'],
+                $app->make(PasswordSecurityService::class),
             );
-        } elseif (is_array($trustedProxies) && $trustedProxies !== []) {
-            TrustProxies::at($trustedProxies);
-        }
+        });
+
+        self::configureTrustedProxies();
 
         RateLimiter::for('api', function (Request $request) {
             if ($request->is('api/v1/sync/*')) {
@@ -120,5 +123,39 @@ class AppServiceProvider extends ServiceProvider
             return Limit::perMinute(max(10, (int) config('security.rate_limits.web_public_per_minute', 60)))
                 ->by((string) $request->ip());
         });
+    }
+
+    public static function configureTrustedProxies(): void
+    {
+        $rawTrustedProxies = config('security.trusted_proxies', []);
+        if (is_string($rawTrustedProxies)) {
+            $trustedProxies = array_values(array_filter(array_map(
+                'trim',
+                explode(',', $rawTrustedProxies)
+            ), static fn (string $value): bool => $value !== ''));
+        } elseif (is_array($rawTrustedProxies)) {
+            $trustedProxies = array_values(array_filter(array_map(
+                static fn (mixed $value): string => trim((string) $value),
+                $rawTrustedProxies
+            ), static fn (string $value): bool => $value !== ''));
+        } else {
+            $trustedProxies = [];
+        }
+
+        $filteredProxies = array_values(array_filter(
+            $trustedProxies,
+            static fn (string $proxy): bool => ! in_array($proxy, ['*', '**'], true)
+        ));
+
+        if (count($filteredProxies) !== count($trustedProxies)) {
+            Log::warning('Wildcard TRUSTED_PROXIES (* or **) is disallowed; ignoring wildcard entry. Configure explicit proxy IPs or CIDRs.');
+        }
+
+        if ($filteredProxies === []) {
+            TrustProxies::flushState();
+            TrustProxies::at([]);
+        } else {
+            TrustProxies::at($filteredProxies);
+        }
     }
 }
