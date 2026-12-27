@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Jobs\SendFcmNotificationJob;
 use App\Mail\NewOwnerApprovalAlertMail;
 use App\Models\EmailOtp;
 use App\Models\User;
@@ -10,6 +11,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Mockery;
@@ -24,6 +26,7 @@ class SuperUserRegistrationAlertTest extends TestCase
 
         Cache::flush();
         Mail::fake();
+        Queue::fake();
         Storage::fake('private');
 
         Schema::dropAllTables();
@@ -153,6 +156,13 @@ class SuperUserRegistrationAlertTest extends TestCase
                 && $mail->applicantName === 'Priya Sharma'
                 && $mail->applicantEmail === 'priya@example.com'
                 && $mail->applicantPhone === '9876543210';
+        });
+
+        Queue::assertPushed(SendFcmNotificationJob::class, function (SendFcmNotificationJob $job) use ($admin, $applicant): bool {
+            return in_array((string) $admin->id, $job->userIds ?? [], true)
+                && ($job->data['type'] ?? null) === 'new_owner_registration'
+                && ($job->data['target_screen'] ?? null) === 'owner_approvals'
+                && ($job->data['applicant_email'] ?? null) === $applicant->email;
         });
     }
 

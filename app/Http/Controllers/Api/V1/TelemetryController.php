@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
 use App\Services\Security\DiagnosticPrivacyService;
+use App\Services\SuperUserAlertService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -594,6 +595,8 @@ class TelemetryController extends Controller
             'created_at' => $now,
             'updated_at' => $now,
         ]);
+
+        app(SuperUserAlertService::class)->sendNewErrorLogAlert($payload, $user);
 
         return ApiResponse::success([
             'id' => $id,

@@ -74,6 +74,10 @@ return [
             env('SUPERUSER_COMPLAINT_ALERT_ENABLED', true),
             FILTER_VALIDATE_BOOLEAN
         ),
+        'superuser_error_alert_enabled' => filter_var(
+            env('SUPERUSER_ERROR_ALERT_ENABLED', true),
+            FILTER_VALIDATE_BOOLEAN
+        ),
         'superuser_alert_emails' => array_values(array_filter(array_map(
             static fn (string $email): string => strtolower(trim($email)),
             explode(',', (string) env('SUPERUSER_ALERT_EMAILS', ''))

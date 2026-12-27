@@ -2,11 +2,13 @@
 
 namespace Tests\Feature;
 
+use App\Jobs\SendFcmNotificationJob;
 use App\Models\User;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Tests\TestCase;
@@ -381,5 +383,45 @@ class Stage5TelemetryPrivacyTest extends TestCase
         $this->assertStringNotContainsString('9876543210', $chunkRaw);
         $this->assertStringNotContainsString('4500', $chunkRaw);
         $this->assertStringNotContainsString('ownera@test.local', $manifestRaw);
+    }
+
+    public function test_report_error_dispatches_fcm_alert_to_active_superusers(): void
+    {
+        Queue::fake();
+        config(['security.notifications.superuser_error_alert_enabled' => true]);
+
+        ['ownerA' => $ownerA] = $this->createUsers();
+        $tokenA = $ownerA->createToken('app')->plainTextToken;
+
+        $superAdmin = new User([
+            'name' => 'Platform SuperAdmin',
+            'email' => 'superadmin@test.local',
+            'phone' => '9900000098',
+            'password' => Hash::make('Pass@123'),
+            'role' => 'SUPER_ADMIN',
+            'status' => 'ACTIVE',
+            'email_verified_at' => now(),
+        ]);
+        $superAdmin->role = 'SUPER_ADMIN';
+        $superAdmin->status = 'ACTIVE';
+        $superAdmin->save();
+
+        $this->withToken($tokenA)
+            ->postJson('/api/v1/telemetry/error', [
+                'business_id' => 'biz-a',
+                'business_name' => 'Zara Enterprise',
+                'page_name' => 'POS Checkout',
+                'problem_summary' => 'Thermal printer socket closed unexpectedly',
+                'device_platform' => 'android',
+            ])
+            ->assertOk();
+
+        Queue::assertPushed(SendFcmNotificationJob::class, function (SendFcmNotificationJob $job) use ($superAdmin): bool {
+            return in_array((string) $superAdmin->id, $job->userIds ?? [], true)
+                && ($job->data['type'] ?? null) === 'new_error_log'
+                && ($job->data['target_screen'] ?? null) === 'error_logs'
+                && ($job->data['page_name'] ?? null) === 'POS Checkout'
+                && ($job->data['business_name'] ?? null) === 'Zara Enterprise';
+        });
     }
 }

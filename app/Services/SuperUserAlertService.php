@@ -101,35 +101,48 @@ class SuperUserAlertService
             return;
         }
 
+        $applicantName = (string) ($user->name ?? 'Applicant');
         $recipients = $this->resolveAlertEmails();
-        if ($recipients === []) {
-            return;
+        if ($recipients !== []) {
+            try {
+                $mailable = new NewOwnerApprovalAlertMail(
+                    applicantName: $applicantName,
+                    applicantEmail: (string) $user->email,
+                    applicantPhone: $user->phone ? (string) $user->phone : null,
+                    registeredAt: $user->created_at?->toIso8601String(),
+                    verifiedAt: $user->email_verified_at?->toIso8601String(),
+                );
+
+                app(EmailManagerService::class)->send(
+                    'info',
+                    $recipients,
+                    $mailable,
+                    [
+                        'category' => 'ADMIN_ALERT_OWNER',
+                        'user_id' => (string) $user->id,
+                        'related_type' => 'user',
+                        'related_id' => (string) $user->id,
+                        'throw_on_failure' => true,
+                    ]
+                );
+            } catch (\Throwable $e) {
+                Log::warning("SMTP delivery failure for SuperUser approval alert for [{$user->email}]: ".$e->getMessage());
+            }
         }
 
-        try {
-            $mailable = new NewOwnerApprovalAlertMail(
-                applicantName: (string) ($user->name ?? 'Applicant'),
-                applicantEmail: (string) $user->email,
-                applicantPhone: $user->phone ? (string) $user->phone : null,
-                registeredAt: $user->created_at?->toIso8601String(),
-                verifiedAt: $user->email_verified_at?->toIso8601String(),
-            );
-
-            app(EmailManagerService::class)->send(
-                'info',
-                $recipients,
-                $mailable,
-                [
-                    'category' => 'ADMIN_ALERT_OWNER',
-                    'user_id' => (string) $user->id,
-                    'related_type' => 'user',
-                    'related_id' => (string) $user->id,
-                    'throw_on_failure' => true,
-                ]
-            );
-        } catch (\Throwable $e) {
-            Log::warning("SMTP delivery failure for SuperUser approval alert for [{$user->email}]: ".$e->getMessage());
-        }
+        $this->dispatchSuperUserFcm(
+            title: 'New Owner Awaiting Approval',
+            body: "{$applicantName} ({$user->email})",
+            data: [
+                'type' => 'new_owner_registration',
+                'category' => 'ADMIN_ALERT',
+                'target_screen' => 'owner_approvals',
+                'user_id' => (string) $user->id,
+                'applicant_name' => $applicantName,
+                'applicant_email' => (string) $user->email,
+            ],
+            contextLabel: "SuperUser owner registration alert [{$user->email}]",
+        );
     }
 
     /**
@@ -194,27 +207,82 @@ class SuperUserAlertService
             }
         }
 
+        $sourceLabel = $businessName ?: ($reporter->name ?: $reporter->email);
+        $this->dispatchSuperUserFcm(
+            title: "New Complaint {$complaintCode} ({$priority})",
+            body: "{$sourceLabel}: {$subjectLine}",
+            data: [
+                'type' => 'new_complaint',
+                'complaint_id' => (string) ($complaintData['id'] ?? ''),
+                'complaint_code' => $complaintCode,
+                'business_name' => (string) ($businessName ?? ''),
+                'priority' => $priority,
+                'category' => $category,
+            ],
+            contextLabel: "SuperUser complaint alert [{$complaintCode}]",
+        );
+    }
+
+    /**
+     * Send push alerts to active SuperUsers when a client error report is recorded.
+     *
+     * @param  array<string, mixed>  $errorPayload
+     */
+    public function sendNewErrorLogAlert(array $errorPayload, User $reporter): void
+    {
+        if (! filter_var(config('security.notifications.superuser_error_alert_enabled', true), FILTER_VALIDATE_BOOLEAN)) {
+            return;
+        }
+
+        $errorId = (string) ($errorPayload['id'] ?? '');
+        $businessName = trim((string) ($errorPayload['business_name'] ?? ''));
+        $pageName = trim((string) ($errorPayload['page_name'] ?? $errorPayload['location'] ?? 'App'));
+        if ($pageName === '') {
+            $pageName = 'App';
+        }
+        $summary = trim((string) ($errorPayload['problem_summary'] ?? 'Application error reported'));
+        if (mb_strlen($summary) > 140) {
+            $summary = mb_substr($summary, 0, 137).'...';
+        }
+
+        $sourceLabel = $businessName !== '' ? $businessName : ($reporter->name ?: $reporter->email ?: 'Client App');
+
+        $this->dispatchSuperUserFcm(
+            title: "New App Error: {$pageName}",
+            body: "{$sourceLabel}: {$summary}",
+            data: [
+                'type' => 'new_error_log',
+                'category' => 'ERROR_LOG',
+                'target_screen' => 'error_logs',
+                'error_id' => $errorId,
+                'business_name' => $businessName,
+                'page_name' => $pageName,
+                'device_platform' => (string) ($errorPayload['device_platform'] ?? ''),
+            ],
+            contextLabel: "SuperUser error log alert [{$errorId}]",
+        );
+    }
+
+    /**
+     * Dispatch an FCM + in-app notification to all active SuperUser/Admin accounts.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private function dispatchSuperUserFcm(string $title, string $body, array $data, string $contextLabel): void
+    {
         try {
             $superUserIds = $this->resolveActiveSuperUserIds();
             if ($superUserIds !== []) {
-                $sourceLabel = $businessName ?: ($reporter->name ?: $reporter->email);
                 SendFcmNotificationJob::dispatch(
                     $superUserIds,
                     null,
-                    "New Complaint {$complaintCode} ({$priority})",
-                    "{$sourceLabel}: {$subjectLine}",
-                    [
-                        'type' => 'new_complaint',
-                        'complaint_id' => (string) ($complaintData['id'] ?? ''),
-                        'complaint_code' => $complaintCode,
-                        'business_name' => (string) ($businessName ?? ''),
-                        'priority' => $priority,
-                        'category' => $category,
-                    ]
+                    $title,
+                    $body,
+                    $data,
                 );
             }
         } catch (\Throwable $e) {
-            Log::warning("FCM dispatch failure for SuperUser complaint alert [{$complaintCode}]: ".$e->getMessage());
+            Log::warning("FCM dispatch failure for {$contextLabel}: ".$e->getMessage());
         }
     }
 }
