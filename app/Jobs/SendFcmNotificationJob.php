@@ -77,7 +77,7 @@ class SendFcmNotificationJob implements ShouldQueue
             : null;
         $dedupeHours = isset($this->data['dedupe_hours']) ? max(0, (int) $this->data['dedupe_hours']) : 24;
 
-        if ($this->persistInApp) {
+        if ($this->persistInApp ?? false) {
             try {
                 if ($this->topic !== null && $this->topic !== '') {
                     $inAppService->notifyAllUsers(
