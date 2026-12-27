@@ -78,6 +78,21 @@ return [
             static fn (string $email): string => strtolower(trim($email)),
             explode(',', (string) env('SUPERUSER_ALERT_EMAILS', ''))
         ), static fn (string $email): bool => $email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL) !== false)),
+        'support_alert_email' => (static function (): string {
+            foreach ([
+                env('SUPERUSER_SUPPORT_ALERT_EMAIL'),
+                env('MAIL_SUPPORT_FROM_ADDRESS'),
+                env('MAIL_SUPPORT_USERNAME'),
+                'support@nubibillerp.nubivagant.in',
+            ] as $candidate) {
+                $email = strtolower(trim((string) $candidate));
+                if ($email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL) !== false) {
+                    return $email;
+                }
+            }
+
+            return 'support@nubibillerp.nubivagant.in';
+        })(),
     ],
 
     'headers' => [

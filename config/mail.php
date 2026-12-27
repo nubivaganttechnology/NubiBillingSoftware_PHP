@@ -81,9 +81,9 @@ return [
         ],
 
         // Dedicated role-based SMTP mailers (e.g., MilesWeb mPanel mailboxes)
-        'noreply' => $roleSmtpMailer('MAIL_NOREPLY', 'noreply@nubibilling.com'),
-        'info' => $roleSmtpMailer('MAIL_INFO', 'info@nubibilling.com'),
-        'support' => $roleSmtpMailer('MAIL_SUPPORT', 'support@nubibilling.com'),
+        'noreply' => $roleSmtpMailer('MAIL_NOREPLY', 'noreply@nubibillerp.nubivagant.in'),
+        'info' => $roleSmtpMailer('MAIL_INFO', 'info@nubibillerp.nubivagant.in'),
+        'support' => $roleSmtpMailer('MAIL_SUPPORT', 'support@nubibillerp.nubivagant.in'),
 
         'ses' => [
             'transport' => 'ses',

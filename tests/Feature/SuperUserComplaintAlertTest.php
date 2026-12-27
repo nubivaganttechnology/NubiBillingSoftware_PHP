@@ -133,6 +133,11 @@ class SuperUserComplaintAlertTest extends TestCase
         config([
             'security.notifications.superuser_complaint_alert_enabled' => true,
             'security.notifications.superuser_alert_emails' => [],
+            'security.notifications.support_alert_email' => 'support@nubibillerp.nubivagant.in',
+            'mail.mailers.support.from' => [
+                'address' => 'support@nubibillerp.nubivagant.in',
+                'name' => 'NubiBilling Support',
+            ],
         ]);
     }
 
@@ -225,8 +230,11 @@ class SuperUserComplaintAlertTest extends TestCase
             $mail->assertSeeInHtml('NubiSuperUser');
             $mail->assertDontSeeInHtml('SecretPass123!');
 
-            return $mail->hasTo('support-alerts@nubibilling.com')
+            return $mail->hasTo('support@nubibillerp.nubivagant.in')
+                && $mail->hasTo('support-alerts@nubibilling.com')
                 && ! $mail->hasTo('super@nubibilling.com')
+                && $mail->hasFrom('support@nubibillerp.nubivagant.in', 'NubiBilling Support')
+                && $mail->hasReplyTo('aarav@zaraenterprise.com', 'Aarav Patel')
                 && $mail->priority === 'HIGH'
                 && $mail->businessName === 'Zara Enterprise';
         });
@@ -244,6 +252,11 @@ class SuperUserComplaintAlertTest extends TestCase
         config([
             'security.notifications.superuser_complaint_alert_enabled' => true,
             'security.notifications.superuser_alert_emails' => [],
+            'security.notifications.support_alert_email' => 'support@nubibillerp.nubivagant.in',
+            'mail.mailers.support.from' => [
+                'address' => 'support@nubibillerp.nubivagant.in',
+                'name' => 'NubiBilling Support',
+            ],
         ]);
 
         foreach ([
@@ -280,10 +293,13 @@ class SuperUserComplaintAlertTest extends TestCase
 
         Mail::assertSent(NewComplaintAlertMail::class, 1);
         Mail::assertSent(NewComplaintAlertMail::class, function (NewComplaintAlertMail $mail): bool {
-            return $mail->hasTo('sa@nubibilling.com')
+            return $mail->hasTo('support@nubibillerp.nubivagant.in')
+                && $mail->hasTo('sa@nubibilling.com')
                 && $mail->hasTo('admin@nubibilling.com')
                 && ! $mail->hasTo('inactive@nubibilling.com')
                 && ! $mail->hasTo('staff@nubibilling.com')
+                && $mail->hasFrom('support@nubibillerp.nubivagant.in')
+                && $mail->hasReplyTo('aarav@zaraenterprise.com')
                 && $mail->businessName === 'NubiBill Software Main';
         });
     }
@@ -314,7 +330,7 @@ class SuperUserComplaintAlertTest extends TestCase
         $supportMailer = Mockery::mock();
         $supportMailer->shouldReceive('to')
             ->once()
-            ->with(['alerts@nubibilling.com'])
+            ->with(['support@nubibillerp.nubivagant.in', 'alerts@nubibilling.com'])
             ->andReturn($pendingMail);
         $supportMailer->shouldReceive('to')
             ->once()
@@ -371,5 +387,33 @@ class SuperUserComplaintAlertTest extends TestCase
 
         Mail::assertNotSent(NewComplaintAlertMail::class);
         Queue::assertNotPushed(SendFcmNotificationJob::class);
+    }
+
+    public function test_raising_complaint_still_emails_support_mailbox_when_no_admin_users_or_alert_emails_configured(): void
+    {
+        config([
+            'security.notifications.superuser_complaint_alert_enabled' => true,
+            'security.notifications.superuser_alert_emails' => [],
+            'security.notifications.support_alert_email' => 'support@nubibillerp.nubivagant.in',
+        ]);
+
+        $reporter = $this->createReporter();
+        $token = $reporter->createToken('app-token')->plainTextToken;
+
+        $this->withHeader('Authorization', 'Bearer '.$token)
+            ->postJson('/api/v1/complaints', [
+                'subject' => 'Cannot generate e-way bill',
+                'description' => 'E-way bill button stays disabled.',
+                'business_id' => 'biz-zara-1',
+                'business_name' => 'Zara Enterprise',
+            ])
+            ->assertStatus(200);
+
+        Mail::assertSent(NewComplaintAlertMail::class, 1);
+        Mail::assertSent(NewComplaintAlertMail::class, function (NewComplaintAlertMail $mail): bool {
+            return $mail->hasTo('support@nubibillerp.nubivagant.in')
+                && $mail->hasFrom('support@nubibillerp.nubivagant.in')
+                && $mail->hasReplyTo('aarav@zaraenterprise.com', 'Aarav Patel');
+        });
     }
 }

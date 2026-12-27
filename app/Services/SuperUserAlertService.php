@@ -11,6 +11,34 @@ use Illuminate\Support\Facades\Log;
 
 class SuperUserAlertService
 {
+    public const string DEFAULT_SUPPORT_ALERT_EMAIL = 'support@nubibillerp.nubivagant.in';
+
+    /**
+     * Resolve the support mailbox address that must always receive complaint alerts.
+     */
+    public function resolveSupportAlertEmail(): string
+    {
+        $configured = strtolower(trim((string) config('security.notifications.support_alert_email', '')));
+        if ($configured !== '' && filter_var($configured, FILTER_VALIDATE_EMAIL) !== false) {
+            return $configured;
+        }
+
+        return self::DEFAULT_SUPPORT_ALERT_EMAIL;
+    }
+
+    /**
+     * Resolve complaint alert recipients: configured SuperUser/Admin alerts plus the support mailbox.
+     *
+     * @return list<string>
+     */
+    public function resolveComplaintAlertEmails(): array
+    {
+        return array_values(array_unique(array_merge(
+            [$this->resolveSupportAlertEmail()],
+            $this->resolveAlertEmails(),
+        )));
+    }
+
     /**
      * Resolve SuperUser/Admin alert email recipients from config or active admin accounts.
      *
@@ -122,7 +150,7 @@ class SuperUserAlertService
         $businessName = ! empty($complaintData['business_name']) ? (string) $complaintData['business_name'] : null;
         $outletName = ! empty($complaintData['outlet_name']) ? (string) $complaintData['outlet_name'] : null;
 
-        $recipients = $this->resolveAlertEmails();
+        $recipients = $this->resolveComplaintAlertEmails();
         if ($recipients !== []) {
             try {
                 $submittedAt = $complaintData['created_at'] ?? null;

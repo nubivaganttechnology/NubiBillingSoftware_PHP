@@ -5,6 +5,7 @@ namespace App\Mail;
 use App\Mail\Concerns\ResolvesMailerSender;
 use Illuminate\Bus\Queueable;
 use Illuminate\Mail\Mailable;
+use Illuminate\Mail\Mailables\Address;
 use Illuminate\Mail\Mailables\Content;
 use Illuminate\Mail\Mailables\Envelope;
 use Illuminate\Queue\SerializesModels;
@@ -40,10 +41,14 @@ class NewComplaintAlertMail extends Mailable
     public function envelope(): Envelope
     {
         $supportAddress = $this->resolveMailerFromAddress('support');
+        $trimmedReporterEmail = trim($this->reporterEmail);
+        $replyTo = ($trimmedReporterEmail !== '' && filter_var($trimmedReporterEmail, FILTER_VALIDATE_EMAIL) !== false)
+            ? [new Address($trimmedReporterEmail, trim($this->reporterName) !== '' ? trim($this->reporterName) : null)]
+            : [];
 
         return new Envelope(
             from: $supportAddress,
-            replyTo: $supportAddress !== null ? [$supportAddress] : [],
+            replyTo: $replyTo,
             subject: "[{$this->priority}] New Support Complaint {$this->complaintCode}: {$this->subjectLine}",
         );
     }
