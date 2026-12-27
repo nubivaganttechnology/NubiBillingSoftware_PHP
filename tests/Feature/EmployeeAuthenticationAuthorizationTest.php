@@ -7,10 +7,12 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
+use Tests\Support\CreatesActiveSubscription;
 
 class EmployeeAuthenticationAuthorizationTest extends TestCase
 {
     use RefreshDatabase;
+    use CreatesActiveSubscription;
 
     public function test_created_staff_can_log_in_and_use_only_non_revoked_permissions(): void
     {
@@ -89,6 +91,11 @@ class EmployeeAuthenticationAuthorizationTest extends TestCase
             'is_deleted' => 0,
             'payload' => json_encode(['fields' => ['businessId' => $businessId, 'ownerUid' => $ownerId]]),
         ]);
+        $this->createActiveSubscription(
+            $businessId,
+            $ownerId,
+        );
+
         DB::table('outlets')->insert([
             'id' => $outletId,
             'business_id' => $businessId,

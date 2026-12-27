@@ -551,7 +551,7 @@ class SubscriptionEd25519LicenseTest extends TestCase
 
         // Lock acquisition timeout fails closed (SQLite Cache::lock simulation; MySQL uses GET_LOCK)
         config(['subscription.signing.private_keys' => null]);
-        $fakeLock = $this->createMock(Lock::class);
+        $fakeLock = $this->createStub(Lock::class);
         $fakeLock->method('block')->willThrowException(new LockTimeoutException('Busy'));
         Cache::shouldReceive('lock')->once()->andReturn($fakeLock);
 

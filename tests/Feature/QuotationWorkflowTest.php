@@ -7,10 +7,12 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Tests\TestCase;
+use Tests\Support\CreatesActiveSubscription;
 
 class QuotationWorkflowTest extends TestCase
 {
     use RefreshDatabase;
+    use CreatesActiveSubscription;
 
     private User $owner;
 
@@ -55,6 +57,11 @@ class QuotationWorkflowTest extends TestCase
                 'businessName' => 'John Hardware',
             ]]),
         ]);
+
+        $this->createActiveSubscription(
+            $this->businessId,
+            (string) $this->owner->id,
+        );
 
         DB::table('customers')->insert([
             'id' => 'cust_qtn_1',

@@ -8,10 +8,12 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Tests\TestCase;
+use Tests\Support\CreatesActiveSubscription;
 
 class DynamicSalesUnitsTest extends TestCase
 {
     use RefreshDatabase;
+    use CreatesActiveSubscription;
 
     private User $owner;
 
@@ -55,6 +57,11 @@ class DynamicSalesUnitsTest extends TestCase
                 'businessTypeId' => 'BT-HARDWARE',
             ]]),
         ]);
+
+        $this->createActiveSubscription(
+            $this->businessId,
+            (string) $this->owner->id,
+        );
 
         DB::table('outlets')->insert([
             'id' => $this->outletId,

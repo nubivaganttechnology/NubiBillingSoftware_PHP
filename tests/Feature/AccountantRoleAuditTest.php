@@ -6,10 +6,12 @@ use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
+use Tests\Support\CreatesActiveSubscription;
 
 class AccountantRoleAuditTest extends TestCase
 {
     use RefreshDatabase;
+    use CreatesActiveSubscription;
 
     private User $admin;
     private User $accountantUser;
@@ -44,6 +46,11 @@ class AccountantRoleAuditTest extends TestCase
             'created_at' => now(),
             'updated_at' => now(),
         ]);
+
+        $this->createActiveSubscription(
+            $this->businessId,
+            (string) $this->admin->id,
+        );
 
         DB::table('outlets')->insert([
             'id' => $this->outletId,
@@ -263,6 +270,24 @@ class AccountantRoleAuditTest extends TestCase
         ];
         $res = $this->actingAs($this->accountantUser)->postJson('/api/v1/invoices', $invoicePayload, $headers);
         $res->assertStatus(403);
+
+        DB::table('invoices')->insert([
+            'id' => 'INV-123',
+            'business_id' => $this->businessId,
+            'outlet_id' => $this->outletId,
+            'status' => 'PAID',
+            'is_deleted' => 0,
+            'created_at' => now(),
+            'updated_at' => now(),
+            'payload' => json_encode([
+                'fields' => [
+                    'invoiceId' => 'INV-123',
+                    'invoiceNumber' => 'INV-123',
+                    'businessId' => $this->businessId,
+                    'outletId' => $this->outletId,
+                ],
+            ]),
+        ]);
 
         // 2. BLOCKED: Cancelling / Modifying Sales Invoices
         $res = $this->actingAs($this->accountantUser)->postJson('/api/v1/invoices/INV-123/cancel', ['reason' => 'Audit cancel'], $headers);

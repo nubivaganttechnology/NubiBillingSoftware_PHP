@@ -8,10 +8,12 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Tests\TestCase;
+use Tests\Support\CreatesActiveSubscription;
 
 class SandGravelCftInventoryTest extends TestCase
 {
     use RefreshDatabase;
+    use CreatesActiveSubscription;
 
     private User $owner;
 
@@ -56,6 +58,11 @@ class SandGravelCftInventoryTest extends TestCase
                 'businessName' => 'Deccan Aggregates & Sands',
             ]]),
         ]);
+
+        $this->createActiveSubscription(
+            $this->businessId,
+            (string) $this->owner->id,
+        );
 
         foreach ([$this->outletA => 'Yard A', $this->outletB => 'Yard B'] as $oId => $oName) {
             DB::table('outlets')->insert([

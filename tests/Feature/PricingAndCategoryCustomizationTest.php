@@ -8,10 +8,12 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Tests\TestCase;
+use Tests\Support\CreatesActiveSubscription;
 
 class PricingAndCategoryCustomizationTest extends TestCase
 {
     use RefreshDatabase;
+    use CreatesActiveSubscription;
 
     private User $owner;
 
@@ -82,6 +84,16 @@ class PricingAndCategoryCustomizationTest extends TestCase
                 ]]),
             ]);
         }
+
+        $this->createActiveSubscription(
+            $this->businessId,
+            (string) $this->owner->id,
+        );
+
+        $this->createActiveSubscription(
+            $this->otherBusinessId,
+            (string) $this->otherOwner->id,
+        );
 
         DB::table('outlets')->insert([
             'id' => $this->outletId,

@@ -10,10 +10,12 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Storage;
 use Tests\TestCase;
+use Tests\Support\CreatesActiveSubscription;
 
 class BusinessSignatureManagementTest extends TestCase
 {
     use RefreshDatabase;
+    use CreatesActiveSubscription;
 
     private User $owner;
 
@@ -92,6 +94,16 @@ class BusinessSignatureManagementTest extends TestCase
                 ]]),
             ],
         ]);
+
+        $this->createActiveSubscription(
+            $this->businessA,
+            (string) $this->owner->id,
+        );
+
+        $this->createActiveSubscription(
+            $this->businessB,
+            (string) $this->otherOwner->id,
+        );
 
         DB::table('outlets')->insert([
             'id' => 'OUT-SIG-A',

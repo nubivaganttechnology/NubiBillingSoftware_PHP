@@ -7,10 +7,12 @@ use App\Services\EmployeePermissionService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
+use Tests\Support\CreatesActiveSubscription;
 
 class EmployeePermissionRevocationTest extends TestCase
 {
     use RefreshDatabase;
+    use CreatesActiveSubscription;
 
     public function test_create_persists_revoked_permission_ids_in_employee_payload(): void
     {
@@ -43,9 +45,13 @@ class EmployeePermissionRevocationTest extends TestCase
         $admin = User::factory()->create(['phone' => '9876543210']);
         $admin->forceFill(['role' => 'ADMIN', 'status' => 'ACTIVE'])->save();
 
+        $this->createBusinessAndOutlet('business_1', 'outlet_1', (string) $admin->id);
+
         $response = $this->actingAs($admin)->postJson('/api/v1/employees', [
             'name' => 'Test Employee',
             'loginEnabled' => false,
+            'businessIds' => ['business_1'],
+            'outletIds' => ['outlet_1'],
             'revoked_permission_ids' => [123],
         ]);
 
@@ -132,6 +138,11 @@ class EmployeePermissionRevocationTest extends TestCase
             'is_deleted' => 0,
             'payload' => json_encode(['fields' => ['businessId' => $businessId, 'ownerUid' => $ownerId]]),
         ]);
+        $this->createActiveSubscription(
+            $businessId,
+            $ownerId,
+        );
+
         DB::table('outlets')->insert([
             'id' => $outletId,
             'business_id' => $businessId,

@@ -11,10 +11,12 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use Tests\TestCase;
+use Tests\Support\CreatesActiveSubscription;
 
 class ReturnSystemTest extends TestCase
 {
     use RefreshDatabase;
+    use CreatesActiveSubscription;
 
     protected User $user;
 
@@ -63,6 +65,11 @@ class ReturnSystemTest extends TestCase
                 'businessName' => 'Return Test Store',
             ]]),
         ]);
+
+        $this->createActiveSubscription(
+            $this->businessId,
+            (string) $this->user->id,
+        );
 
         DB::table('outlets')->insert([
             'id' => $this->outletId,

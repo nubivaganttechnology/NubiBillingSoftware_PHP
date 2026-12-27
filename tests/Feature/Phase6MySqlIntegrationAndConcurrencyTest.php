@@ -125,6 +125,7 @@ class Phase6MySqlIntegrationAndConcurrencyTest extends TestCase
         $bizIds = array_values(array_unique($this->createdBusinessIds));
 
         if ($bizIds !== []) {
+            DB::table('gateway_webhook_events')->whereIn('business_id', $bizIds)->delete();
             DB::table('business_license_tokens')->whereIn('business_id', $bizIds)->delete();
             DB::table('subscription_audit_logs')->whereIn('business_id', $bizIds)->delete();
             $payIds = DB::table('subscription_payments')->whereIn('business_id', $bizIds)->pluck('id')->all();

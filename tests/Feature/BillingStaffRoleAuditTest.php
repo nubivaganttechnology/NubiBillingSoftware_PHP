@@ -6,10 +6,12 @@ use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
+use Tests\Support\CreatesActiveSubscription;
 
 class BillingStaffRoleAuditTest extends TestCase
 {
     use RefreshDatabase;
+    use CreatesActiveSubscription;
 
     private User $admin;
     private User $billingStaffUser;
@@ -52,6 +54,11 @@ class BillingStaffRoleAuditTest extends TestCase
             'created_at' => now(),
             'updated_at' => now(),
         ]);
+
+        $this->createActiveSubscription(
+            $this->businessId,
+            (string) $this->admin->id,
+        );
 
         DB::table('outlets')->insert([
             'id' => $this->outletId,
@@ -284,6 +291,24 @@ class BillingStaffRoleAuditTest extends TestCase
         $this->actingAs($this->billingStaffUser)
             ->postJson('/api/v1/purchases', ['business_id' => $this->businessId])
             ->assertForbidden();
+
+        DB::table('suppliers')->insert([
+            'id' => 'sup_1',
+            'business_id' => $this->businessId,
+            'outlet_id' => $this->outletId,
+            'status' => 'ACTIVE',
+            'is_deleted' => 0,
+            'created_at' => now(),
+            'updated_at' => now(),
+            'payload' => json_encode([
+                'fields' => [
+                    'supplierId' => 'sup_1',
+                    'businessId' => $this->businessId,
+                    'outletId' => $this->outletId,
+                    'name' => 'Restricted Test Supplier',
+                ],
+            ]),
+        ]);
 
         // 2. Suppliers
         $this->actingAs($this->billingStaffUser)

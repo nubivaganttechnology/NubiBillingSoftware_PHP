@@ -7,10 +7,12 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Tests\TestCase;
+use Tests\Support\CreatesActiveSubscription;
 
 class ProductCatalogSearchTest extends TestCase
 {
     use RefreshDatabase;
+    use CreatesActiveSubscription;
 
     private User $owner;
 
@@ -48,6 +50,11 @@ class ProductCatalogSearchTest extends TestCase
             'created_at' => now(),
             'updated_at' => now(),
         ]);
+
+        $this->createActiveSubscription(
+            'business-search-test',
+            (string) $this->owner->id,
+        );
     }
 
     public function test_search_returns_global_catalog_rows_by_scalar_columns_and_master_id(): void

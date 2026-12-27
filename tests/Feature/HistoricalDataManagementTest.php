@@ -10,10 +10,12 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use Tests\TestCase;
+use Tests\Support\CreatesActiveSubscription;
 
 class HistoricalDataManagementTest extends TestCase
 {
     use RefreshDatabase;
+    use CreatesActiveSubscription;
 
     protected User $user;
 
@@ -65,6 +67,11 @@ class HistoricalDataManagementTest extends TestCase
             'created_at' => now(),
             'updated_at' => now(),
         ]);
+
+        $this->createActiveSubscription(
+            $this->businessId,
+            (string) $this->user->id,
+        );
 
         DB::table('outlets')->insert([
             'id' => $this->outletId,
