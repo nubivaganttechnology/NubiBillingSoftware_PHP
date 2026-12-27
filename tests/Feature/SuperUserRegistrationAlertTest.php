@@ -322,10 +322,16 @@ class SuperUserRegistrationAlertTest extends TestCase
             ->with(Mockery::type(NewOwnerApprovalAlertMail::class))
             ->andThrow(new RuntimeException('SMTP connection refused'));
 
-        Mail::shouldReceive('to')
+        $infoMailer = Mockery::mock();
+        $infoMailer->shouldReceive('to')
             ->once()
             ->with(['alerts@nubibilling.com'])
             ->andReturn($pendingMail);
+
+        Mail::shouldReceive('mailer')
+            ->once()
+            ->with('info')
+            ->andReturn($infoMailer);
 
         $response = $this->postJson('/api/v1/auth/email-otp/verify', [
             'email' => $applicant->email,

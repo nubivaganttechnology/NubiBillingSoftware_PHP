@@ -6,8 +6,8 @@ use App\Jobs\SendFcmNotificationJob;
 use App\Mail\NewComplaintAlertMail;
 use App\Mail\NewOwnerApprovalAlertMail;
 use App\Models\User;
+use App\Services\Email\EmailManagerService;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Mail;
 
 class SuperUserAlertService
 {
@@ -87,7 +87,18 @@ class SuperUserAlertService
                 verifiedAt: $user->email_verified_at?->toIso8601String(),
             );
 
-            Mail::to($recipients)->send($mailable);
+            app(EmailManagerService::class)->send(
+                'info',
+                $recipients,
+                $mailable,
+                [
+                    'category' => 'ADMIN_ALERT_OWNER',
+                    'user_id' => (string) $user->id,
+                    'related_type' => 'user',
+                    'related_id' => (string) $user->id,
+                    'throw_on_failure' => true,
+                ]
+            );
         } catch (\Throwable $e) {
             Log::warning("SMTP delivery failure for SuperUser approval alert for [{$user->email}]: ".$e->getMessage());
         }
@@ -137,7 +148,19 @@ class SuperUserAlertService
                     hasAttachment: ! empty($complaintData['attachment_url']) || ! empty($complaintData['attachment_name']),
                 );
 
-                Mail::to($recipients)->send($mailable);
+                app(EmailManagerService::class)->send(
+                    'support',
+                    $recipients,
+                    $mailable,
+                    [
+                        'category' => 'ADMIN_ALERT_COMPLAINT',
+                        'business_id' => ! empty($complaintData['business_id']) ? (string) $complaintData['business_id'] : null,
+                        'user_id' => (string) $reporter->id,
+                        'related_type' => 'user_complaint',
+                        'related_id' => (string) ($complaintData['id'] ?? $complaintCode),
+                        'throw_on_failure' => true,
+                    ]
+                );
             } catch (\Throwable $e) {
                 Log::warning("SMTP delivery failure for SuperUser complaint alert [{$complaintCode}]: ".$e->getMessage());
             }

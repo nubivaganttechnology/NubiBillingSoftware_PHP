@@ -10,11 +10,12 @@ use App\Models\Business;
 use App\Models\BusinessSubscription;
 use App\Models\SubscriptionPayment;
 use App\Models\User;
+use App\Services\Email\EmailManagerService;
+use App\Services\Email\EmailSanitizer;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 
@@ -194,31 +195,56 @@ class SubscriptionNotificationService
         $gatewayLabel = trim((string) ($payment?->gateway_provider ?? $subscription->source_channel ?? 'NubiBilling'));
         $businessLogoDataUri = $this->resolveBusinessLogoDataUri($businessId);
 
+        $anyAccepted = false;
+        $attempted = 0;
+
         foreach ($this->resolveBusinessOwners($businessId) as $owner) {
             if (empty($owner->email) || ! filter_var($owner->email, FILTER_VALIDATE_EMAIL)) {
                 continue;
             }
 
+            $attempted++;
             try {
-                Mail::mailer('info')->to((string) $owner->email)->send(new SubscriptionBillMail(
-                    recipientName: (string) ($owner->name ?: 'Business Owner'),
-                    businessName: $businessName,
-                    planName: (string) $subscription->plan_name_snapshot,
-                    billNumber: $billNumber,
-                    amountFormatted: $amountFormatted,
-                    purchasedAtFormatted: $purchasedAtFormatted,
-                    validFromFormatted: $validFromFormatted,
-                    validUntilFormatted: $validUntilFormatted,
-                    statusLabel: $statusLabel,
-                    paymentReference: $paymentReference,
-                    gatewayLabel: $gatewayLabel,
-                    sourceLabel: $sourceLabel,
-                    subscriptionId: (string) $subscription->id,
-                    businessLogoDataUri: $businessLogoDataUri,
-                ));
+                $result = app(EmailManagerService::class)->send(
+                    'info',
+                    (string) $owner->email,
+                    new SubscriptionBillMail(
+                        recipientName: (string) ($owner->name ?: 'Business Owner'),
+                        businessName: $businessName,
+                        planName: (string) $subscription->plan_name_snapshot,
+                        billNumber: $billNumber,
+                        amountFormatted: $amountFormatted,
+                        purchasedAtFormatted: $purchasedAtFormatted,
+                        validFromFormatted: $validFromFormatted,
+                        validUntilFormatted: $validUntilFormatted,
+                        statusLabel: $statusLabel,
+                        paymentReference: $paymentReference,
+                        gatewayLabel: $gatewayLabel,
+                        sourceLabel: $sourceLabel,
+                        subscriptionId: (string) $subscription->id,
+                        businessLogoDataUri: $businessLogoDataUri,
+                    ),
+                    [
+                        'category' => 'SUBSCRIPTION_BILL',
+                        'idempotency_key' => "sub_bill:{$subscription->id}:".EmailSanitizer::hashEmail((string) $owner->email),
+                        'business_id' => $businessId,
+                        'user_id' => (string) $owner->id,
+                        'related_type' => 'business_subscription',
+                        'related_id' => (string) $subscription->id,
+                        'throw_on_failure' => true,
+                    ]
+                );
+                if ($result['accepted'] || $result['duplicate_skipped']) {
+                    $anyAccepted = true;
+                }
             } catch (\Throwable $e) {
                 Log::warning("SMTP failure sending subscription bill email to [{$owner->email}]: ".$e->getMessage());
             }
+        }
+
+        // Release cache dedupe lock if every SMTP attempt failed so a subsequent trigger/retry is not permanently dropped.
+        if ($attempted > 0 && ! $anyAccepted) {
+            Cache::forget($dedupeKey);
         }
     }
 
@@ -293,6 +319,8 @@ class SubscriptionNotificationService
             expiresAtFormatted: $expiresFormatted,
             daysRemaining: $daysLeft,
             queuedPlanName: $queuedPlanName,
+            subscriptionId: (string) $sub->id,
+            idempotencyPrefix: $dedupeKey,
         );
 
         return true;
@@ -346,6 +374,8 @@ class SubscriptionNotificationService
             expiresAtFormatted: $expiresFormatted,
             daysRemaining: 0,
             queuedPlanName: $nextName,
+            subscriptionId: (string) ($nextActive?->id ?? $expiredSub->id),
+            idempotencyPrefix: $dedupeKey,
         );
     }
 
@@ -357,6 +387,8 @@ class SubscriptionNotificationService
         ?string $expiresAtFormatted,
         ?int $daysRemaining,
         ?string $queuedPlanName,
+        ?string $subscriptionId = null,
+        ?string $idempotencyPrefix = null,
     ): void {
         foreach ($this->resolveBusinessOwners($businessId) as $owner) {
             if (empty($owner->email) || ! filter_var($owner->email, FILTER_VALIDATE_EMAIL)) {
@@ -364,15 +396,30 @@ class SubscriptionNotificationService
             }
 
             try {
-                Mail::mailer('info')->to((string) $owner->email)->send(new SubscriptionEndingMail(
-                    recipientName: (string) ($owner->name ?: 'Business Owner'),
-                    businessName: $businessName,
-                    planName: $planName,
-                    statusType: $statusType,
-                    expiresAtFormatted: $expiresAtFormatted,
-                    daysRemaining: $daysRemaining,
-                    queuedPlanName: $queuedPlanName,
-                ));
+                app(EmailManagerService::class)->send(
+                    'info',
+                    (string) $owner->email,
+                    new SubscriptionEndingMail(
+                        recipientName: (string) ($owner->name ?: 'Business Owner'),
+                        businessName: $businessName,
+                        planName: $planName,
+                        statusType: $statusType,
+                        expiresAtFormatted: $expiresAtFormatted,
+                        daysRemaining: $daysRemaining,
+                        queuedPlanName: $queuedPlanName,
+                    ),
+                    [
+                        'category' => 'SUBSCRIPTION_LIFECYCLE',
+                        'idempotency_key' => $idempotencyPrefix !== null
+                            ? "{$idempotencyPrefix}:".EmailSanitizer::hashEmail((string) $owner->email)
+                            : null,
+                        'business_id' => $businessId,
+                        'user_id' => (string) $owner->id,
+                        'related_type' => 'business_subscription',
+                        'related_id' => $subscriptionId,
+                        'throw_on_failure' => true,
+                    ]
+                );
             } catch (\Throwable $e) {
                 Log::warning("SMTP failure sending subscription email to [{$owner->email}]: ".$e->getMessage());
             }

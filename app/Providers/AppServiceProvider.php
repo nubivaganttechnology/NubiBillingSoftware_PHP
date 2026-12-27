@@ -3,6 +3,9 @@
 namespace App\Providers;
 
 use App\Auth\PepperedEloquentUserProvider;
+use App\Services\Email\Contracts\ImapClientInterface;
+use App\Services\Email\Imap\NativeImapClient;
+use App\Services\Email\Imap\PurePhpImapClient;
 use App\Services\PasswordSecurityService;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Middleware\TrustProxies;
@@ -20,7 +23,20 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        $this->app->bind(ImapClientInterface::class, function (): ImapClientInterface {
+            $driver = strtolower((string) config('mail.monitoring.imap.driver', 'auto'));
+            $hasNative = extension_loaded('imap') && function_exists('imap_open');
+
+            if ($driver === 'native') {
+                return new NativeImapClient;
+            }
+
+            if ($driver === 'auto' && $hasNative) {
+                return new NativeImapClient;
+            }
+
+            return new PurePhpImapClient;
+        });
     }
 
     /**

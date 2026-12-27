@@ -14,17 +14,20 @@ use App\Models\EmailOtp;
 use App\Models\TermsAndCondition;
 use App\Models\User;
 use App\Models\UserDocument;
+use App\Services\Email\EmailManagerService;
+use App\Services\Email\EmailSanitizer;
 use App\Services\EmployeePermissionService;
 use App\Services\PasswordSecurityService;
 use App\Services\SuperUserAlertService;
 use App\Services\TurnstileService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Facades\Storage;
 
 class AuthController extends Controller
 {
@@ -65,7 +68,8 @@ class AuthController extends Controller
             );
         }
 
-        return DB::transaction(function () use ($request) {
+        $uploadedFiles = [];
+        $txResult = DB::transaction(function () use ($request, &$uploadedFiles) {
             $currentTerms = TermsAndCondition::query()
                 ->published()
                 ->orderByDesc('published_at')
@@ -96,6 +100,7 @@ class AuthController extends Controller
             $photoPath = null;
             if ($request->hasFile('photo')) {
                 $photoPath = $request->file('photo')->store('photos', 'private');
+                $uploadedFiles[] = $photoPath;
             }
 
             // Create user with forced INACTIVE status, USER role, and server-recorded Terms acceptance
@@ -116,6 +121,7 @@ class AuthController extends Controller
             // Store Aadhaar Document (Optional)
             if ($request->hasFile('aadhaar_file')) {
                 $aadhaarPath = $request->file('aadhaar_file')->store('documents', 'private');
+                $uploadedFiles[] = $aadhaarPath;
                 UserDocument::create([
                     'user_id' => $user->id,
                     'type' => 'AADHAAR',
@@ -126,6 +132,7 @@ class AuthController extends Controller
 
             // Store PAN Document (Mandatory)
             $panPath = $request->file('pan_file')->store('documents', 'private');
+            $uploadedFiles[] = $panPath;
             UserDocument::create([
                 'user_id' => $user->id,
                 'type' => 'PAN',
@@ -135,6 +142,7 @@ class AuthController extends Controller
 
             // Store Voter Card Document (Mandatory)
             $voterPath = $request->file('voter_file')->store('documents', 'private');
+            $uploadedFiles[] = $voterPath;
             UserDocument::create([
                 'user_id' => $user->id,
                 'type' => 'VOTER',
@@ -144,7 +152,7 @@ class AuthController extends Controller
 
             // Generate cryptographically secure 6-digit OTP (5-minute expiration)
             $otp = (string) random_int(100000, 999999);
-            EmailOtp::create([
+            $otpRecord = EmailOtp::create([
                 'email' => $user->email,
                 'purpose' => EmailOtp::PURPOSE_REGISTRATION,
                 'code_hash' => Hash::make($otp),
@@ -153,21 +161,127 @@ class AuthController extends Controller
                 'created_at' => now(),
             ]);
 
-            // Dispatch OTP email through configured SMTP provider
-            try {
-                Mail::mailer('noreply')->to($user->email)->send(new SendOtpMail($otp, EmailOtp::PURPOSE_REGISTRATION, 5));
-            } catch (\Throwable $e) {
-                Log::error("SMTP delivery failure for registration OTP to [{$user->email}]: ".$e->getMessage());
-                // Throw exception so DB transaction rolls back cleanly
+            return [
+                'user' => $user,
+                'otp' => $otp,
+                'otp_id' => $otpRecord->id,
+            ];
+        });
+
+        if ($txResult instanceof JsonResponse) {
+            return $txResult;
+        }
+
+        /** @var User $user */
+        $user = $txResult['user'];
+        $otp = $txResult['otp'];
+        $otpId = $txResult['otp_id'];
+
+        // Dispatch OTP email synchronously OUTSIDE the terms_and_conditions lock transaction
+        try {
+            $sendResult = app(EmailManagerService::class)->send(
+                'noreply',
+                $user->email,
+                new SendOtpMail($otp, EmailOtp::PURPOSE_REGISTRATION, 5),
+                [
+                    'category' => 'OTP_REGISTRATION',
+                    'user_id' => (string) $user->id,
+                    'related_type' => 'email_otp',
+                    'related_id' => (string) $otpId,
+                    'contains_sensitive_secret' => true,
+                    'subject_hint' => 'Verify Your NubiBilling Account',
+                    'throw_on_failure' => false,
+                ]
+            );
+
+            if (! $sendResult['accepted']) {
+                // CRITICAL: Never delete an account when SMTP outcome was ambiguous (email may already be in flight!)
+                if ($sendResult['outcome'] === \App\Models\EmailMessage::SMTP_AMBIGUOUS) {
+                    Log::warning('Registration OTP SMTP outcome ambiguous; preserving INACTIVE account for OTP resend recovery', [
+                        'event' => 'registration_otp_ambiguous',
+                        'user_id' => (string) $user->id,
+                    ]);
+
+                    return ApiResponse::success(
+                        ['email' => $user->email],
+                        'Registration received. If you do not receive a verification code shortly, please use Resend OTP.',
+                        201
+                    );
+                }
+
+                Log::error('Registration OTP definitive send failure', [
+                    'event' => 'registration_otp_failed',
+                    'outcome' => $sendResult['outcome'],
+                ]);
+
+                // Transactional, idempotent compensation: NEVER delete concurrently verified/activated accounts
+                // or accounts where another registration OTP generation has progressed concurrently.
+                $shouldDeleteFiles = false;
+                try {
+                    $shouldDeleteFiles = DB::transaction(function () use ($user, $otpId): bool {
+                        $lockedUser = User::withTrashed()->where('id', $user->id)->lockForUpdate()->first();
+                        if (! $lockedUser) {
+                            return false;
+                        }
+                        if ($lockedUser->email_verified_at !== null || strtoupper((string) $lockedUser->status) !== 'INACTIVE') {
+                            return false;
+                        }
+
+                        $normalizedEmail = EmailSanitizer::normalizeEmail((string) $lockedUser->email);
+                        $hasSiblingOtp = EmailOtp::where('email', $normalizedEmail)
+                            ->where('purpose', EmailOtp::PURPOSE_REGISTRATION)
+                            ->where('id', '!=', $otpId)
+                            ->lockForUpdate()
+                            ->exists();
+                        if ($hasSiblingOtp) {
+                            return false;
+                        }
+
+                        EmailOtp::where('id', $otpId)->delete();
+                        UserDocument::where('user_id', $lockedUser->id)->delete();
+                        $lockedUser->forceDelete();
+
+                        return true;
+                    });
+                } catch (\Throwable $cleanupErr) {
+                    Log::error('Registration compensation DB cleanup failed', [
+                        'event' => 'registration_compensation_db_failed',
+                        'user_id' => (string) $user->id,
+                        'exception_class' => $cleanupErr::class,
+                    ]);
+                }
+
+                if ($shouldDeleteFiles) {
+                    foreach ($uploadedFiles as $path) {
+                        try {
+                            Storage::disk('private')->delete($path);
+                        } catch (\Throwable $fileErr) {
+                            Log::error('Registration compensation KYC file cleanup failed', [
+                                'event' => 'registration_compensation_file_failed',
+                                'exception_class' => $fileErr::class,
+                            ]);
+                        }
+                    }
+                }
+
                 throw new \RuntimeException('Unable to send the verification email right now. Please try again later.');
             }
+        } catch (\RuntimeException $re) {
+            throw $re;
+        } catch (\Throwable $e) {
+            Log::error('Registration OTP dispatch error', [
+                'event' => 'registration_otp_exception',
+                'exception_class' => $e::class,
+            ]);
 
-            return ApiResponse::success(
-                ['email' => $user->email],
-                'Registration successful. Please verify your email with the OTP sent.',
-                201
-            );
-        });
+            throw new \RuntimeException('Unable to send the verification email right now. Please try again later.');
+        }
+
+        return ApiResponse::success(
+            ['email' => $user->email],
+            'Registration successful. Please verify your email with the OTP sent.',
+            201
+        );
     }
 
     /**
@@ -175,59 +289,114 @@ class AuthController extends Controller
      */
     public function resendOtp(ResendOtpRequest $request): JsonResponse
     {
-        $email = strtolower(trim((string) $request->email));
-
-        // Check 60-second cooldown
-        $latestOtp = EmailOtp::where('email', $email)
-            ->where('purpose', EmailOtp::PURPOSE_REGISTRATION)
-            ->latest('created_at')
-            ->first();
-
-        if ($latestOtp && $latestOtp->created_at->diffInSeconds(now()) < 60) {
-            $remaining = 60 - $latestOtp->created_at->diffInSeconds(now());
-
+        $email = EmailSanitizer::normalizeEmail((string) $request->email);
+        $smtpTimeout = max(5, (int) config('mail.mailers.noreply.timeout', config('mail.mailers.smtp.timeout', 30)));
+        // Socket timeout is not a hard total deadline (DNS + TLS + auth + bcrypt + DB); use generous margin
+        $lockTtl = max(60, ($smtpTimeout * 2) + 30);
+        $lock = Cache::lock('otp_send:registration:'.sha1($email), $lockTtl);
+        if (! $lock->get()) {
             return ApiResponse::error(
-                "Please wait {$remaining} seconds before requesting a new OTP.",
+                'A verification code request is already being processed. Please wait a moment and try again.',
                 429,
                 null,
                 'THROTTLED'
             );
         }
 
-        // Invalidate older unconsumed OTPs for this email address and purpose
-        EmailOtp::where('email', $email)
-            ->where('purpose', EmailOtp::PURPOSE_REGISTRATION)
-            ->whereNull('consumed_at')
-            ->update(['consumed_at' => now()]);
-
-        // Generate fresh 6-digit OTP (5-minute expiration)
-        $otp = (string) random_int(100000, 999999);
-        EmailOtp::create([
-            'email' => $email,
-            'purpose' => EmailOtp::PURPOSE_REGISTRATION,
-            'code_hash' => Hash::make($otp),
-            'expires_at' => now()->addMinutes(5),
-            'attempts' => 0,
-            'created_at' => now(),
-        ]);
-
         try {
-            Mail::mailer('noreply')->to($email)->send(new SendOtpMail($otp, EmailOtp::PURPOSE_REGISTRATION, 5));
-        } catch (\Throwable $e) {
-            Log::error("SMTP delivery failure for resend OTP to [{$email}]: ".$e->getMessage());
+            // Check 60-second cooldown inside atomic lock
+            $latestOtp = EmailOtp::where('email', $email)
+                ->where('purpose', EmailOtp::PURPOSE_REGISTRATION)
+                ->latest('created_at')
+                ->first();
 
-            return ApiResponse::error(
-                'Unable to send the verification email right now. Please try again later.',
-                500,
-                null,
-                'EMAIL_DELIVERY_FAILED'
+            if ($latestOtp && $latestOtp->created_at->diffInSeconds(now()) < 60) {
+                $remaining = 60 - $latestOtp->created_at->diffInSeconds(now());
+
+                return ApiResponse::error(
+                    "Please wait {$remaining} seconds before requesting a new OTP.",
+                    429,
+                    null,
+                    'THROTTLED'
+                );
+            }
+
+            // Capture exact existing OTP generation IDs BEFORE inserting the new OTP (prevents out-of-order invalidation)
+            $previousOtpIds = EmailOtp::where('email', $email)
+                ->where('purpose', EmailOtp::PURPOSE_REGISTRATION)
+                ->whereNull('consumed_at')
+                ->pluck('id')
+                ->all();
+
+            // Generate fresh 6-digit OTP (5-minute expiration); keep previous OTPs valid until SMTP accepts
+            $otp = (string) random_int(100000, 999999);
+            $otpRecord = EmailOtp::create([
+                'email' => $email,
+                'purpose' => EmailOtp::PURPOSE_REGISTRATION,
+                'code_hash' => Hash::make($otp),
+                'expires_at' => now()->addMinutes(5),
+                'attempts' => 0,
+                'created_at' => now(),
+            ]);
+
+            $sendResult = app(EmailManagerService::class)->send(
+                'noreply',
+                $email,
+                new SendOtpMail($otp, EmailOtp::PURPOSE_REGISTRATION, 5),
+                [
+                    'category' => 'OTP_REGISTRATION',
+                    'related_type' => 'email_otp',
+                    'related_id' => (string) $otpRecord->id,
+                    'contains_sensitive_secret' => true,
+                    'subject_hint' => 'Verify Your NubiBilling Account',
+                    'throw_on_failure' => false,
+                ]
             );
-        }
 
-        return ApiResponse::success(
-            null,
-            'A new verification code has been sent to your email.'
-        );
+            if (! $sendResult['accepted']) {
+                // Ambiguous outcome: email may already be delivered — preserve BOTH new and old OTPs!
+                if ($sendResult['outcome'] === \App\Models\EmailMessage::SMTP_AMBIGUOUS) {
+                    Log::warning('Resend OTP delivery outcome ambiguous; preserving OTP generation', [
+                        'event' => 'otp_resend_ambiguous',
+                        'purpose' => EmailOtp::PURPOSE_REGISTRATION,
+                    ]);
+
+                    return ApiResponse::success(
+                        null,
+                        'If you do not receive a verification code shortly, please try again after the cooldown.'
+                    );
+                }
+
+                Log::error('Resend OTP delivery failed', [
+                    'event' => 'otp_resend_failed',
+                    'purpose' => EmailOtp::PURPOSE_REGISTRATION,
+                    'outcome' => $sendResult['outcome'],
+                ]);
+                // Delete unsent OTP record ONLY on confirmed submission failure
+                $otpRecord->delete();
+
+                return ApiResponse::error(
+                    'Unable to send the verification email right now. Please try again later.',
+                    500,
+                    null,
+                    'EMAIL_DELIVERY_FAILED'
+                );
+            }
+
+            // Invalidate ONLY the exact older generation IDs captured before sending (never newer OTPs!)
+            if ($previousOtpIds !== []) {
+                EmailOtp::whereIn('id', $previousOtpIds)
+                    ->whereNull('consumed_at')
+                    ->update(['consumed_at' => now()]);
+            }
+
+            return ApiResponse::success(
+                null,
+                'A new verification code has been sent to your email.'
+            );
+        } finally {
+            $lock->release();
+        }
     }
 
     /**
@@ -235,21 +404,21 @@ class AuthController extends Controller
      */
     public function verifyOtp(VerifyOtpRequest $request): JsonResponse
     {
-        $email = strtolower(trim((string) $request->email));
+        $email = EmailSanitizer::normalizeEmail((string) $request->email);
         $otp = trim((string) $request->otp);
         $alertUser = null;
 
         $response = DB::transaction(function () use ($email, $otp, &$alertUser) {
             $alertUser = null;
 
-            $record = EmailOtp::where('email', $email)
+            $unconsumed = EmailOtp::where('email', $email)
                 ->where('purpose', EmailOtp::PURPOSE_REGISTRATION)
                 ->whereNull('consumed_at')
-                ->latest('created_at')
+                ->orderByDesc('created_at')
                 ->lockForUpdate()
-                ->first();
+                ->get();
 
-            if (! $record) {
+            if ($unconsumed->isEmpty()) {
                 return ApiResponse::error(
                     'No pending verification code found. Please request a new one.',
                     422,
@@ -258,7 +427,11 @@ class AuthController extends Controller
                 );
             }
 
-            if ($record->isLocked()) {
+            /** @var EmailOtp $latest */
+            $latest = $unconsumed->first();
+            $effectiveAttempts = (int) $unconsumed->sum('attempts');
+
+            if ($latest->isLocked() || $effectiveAttempts >= 5) {
                 return ApiResponse::error(
                     'Verification code locked due to too many failed attempts. Please request a new one.',
                     422,
@@ -267,7 +440,8 @@ class AuthController extends Controller
                 );
             }
 
-            if ($record->isExpired()) {
+            $validCandidates = $unconsumed->filter(static fn (EmailOtp $row): bool => ! $row->isExpired());
+            if ($validCandidates->isEmpty()) {
                 return ApiResponse::error(
                     'Verification code has expired. Please request a new one.',
                     422,
@@ -276,10 +450,12 @@ class AuthController extends Controller
                 );
             }
 
-            if (! Hash::check($otp, $record->code_hash)) {
-                $record->increment('attempts');
-                $record->refresh();
-                if ($record->attempts >= 5) {
+            // Check all unexpired unconsumed generations so a previously delivered OTP stays usable after an ambiguous resend
+            $matched = $validCandidates->first(static fn (EmailOtp $row): bool => Hash::check($otp, $row->code_hash));
+
+            if (! $matched instanceof EmailOtp) {
+                $latest->increment('attempts');
+                if (($effectiveAttempts + 1) >= 5) {
                     return ApiResponse::error(
                         'Maximum verification attempts exceeded. Code has been locked.',
                         422,
@@ -296,8 +472,23 @@ class AuthController extends Controller
                 );
             }
 
-            // OTP is valid - consume immediately
-            $record->update(['consumed_at' => now()]);
+            // Atomic consumption of matched OTP + atomic invalidation of all sibling unconsumed generations
+            $consumed = EmailOtp::where('id', $matched->id)
+                ->whereNull('consumed_at')
+                ->update(['consumed_at' => now()]);
+            if ($consumed !== 1) {
+                return ApiResponse::error(
+                    'Verification code has already been used. Please request a new one.',
+                    422,
+                    null,
+                    'OTP_INVALID'
+                );
+            }
+
+            EmailOtp::where('email', $email)
+                ->where('purpose', EmailOtp::PURPOSE_REGISTRATION)
+                ->whereNull('consumed_at')
+                ->update(['consumed_at' => now()]);
 
             $user = User::whereRaw('LOWER(email) = ?', [$email])
                 ->lockForUpdate()
@@ -452,7 +643,7 @@ class AuthController extends Controller
             'email' => 'required|email|max:255',
         ]);
 
-        $email = strtolower(trim($validated['email']));
+        $email = EmailSanitizer::normalizeEmail((string) $validated['email']);
         $user = User::where('email', $email)->first();
         $preventEnumeration = (bool) config('security.auth.prevent_user_enumeration', true);
 
@@ -478,63 +669,118 @@ class AuthController extends Controller
             return ApiResponse::error('Staff password resets must be performed by the store owner or administrator in Users & Staff.', 403, null, 'STAFF_ACCOUNT');
         }
 
-        // Check 60-second cooldown
-        $latestOtp = EmailOtp::where('email', $email)
-            ->where('purpose', EmailOtp::PURPOSE_FORGOT_PASSWORD)
-            ->latest('created_at')
-            ->first();
-
-        if ($latestOtp && $latestOtp->created_at->diffInSeconds(now()) < 60) {
-            $remaining = 60 - $latestOtp->created_at->diffInSeconds(now());
-
+        $smtpTimeout = max(5, (int) config('mail.mailers.noreply.timeout', config('mail.mailers.smtp.timeout', 30)));
+        $lockTtl = max(60, ($smtpTimeout * 2) + 30);
+        $lock = Cache::lock('otp_send:forgot_password:'.sha1($email), $lockTtl);
+        if (! $lock->get()) {
             return ApiResponse::error(
-                "Please wait {$remaining} seconds before requesting a new OTP.",
+                'A verification code request is already being processed. Please wait a moment and try again.',
                 429,
                 null,
                 'THROTTLED'
             );
         }
 
-        // Invalidate older unconsumed forgot password OTPs
-        EmailOtp::where('email', $email)
-            ->where('purpose', EmailOtp::PURPOSE_FORGOT_PASSWORD)
-            ->whereNull('consumed_at')
-            ->update(['consumed_at' => now()]);
-
-        // Generate fresh 6-digit OTP (5-minute expiration)
-        $otp = (string) random_int(100000, 999999);
-        EmailOtp::create([
-            'email' => $email,
-            'purpose' => EmailOtp::PURPOSE_FORGOT_PASSWORD,
-            'code_hash' => Hash::make($otp),
-            'expires_at' => now()->addMinutes(5),
-            'attempts' => 0,
-            'created_at' => now(),
-        ]);
-
         try {
-            Mail::mailer('noreply')->to($email)->send(new SendOtpMail($otp, EmailOtp::PURPOSE_FORGOT_PASSWORD, 5));
-        } catch (\Throwable $e) {
-            Log::error("SMTP delivery failure for forgot password OTP to [{$email}]: ".$e->getMessage());
+            // Check 60-second cooldown inside atomic lock
+            $latestOtp = EmailOtp::where('email', $email)
+                ->where('purpose', EmailOtp::PURPOSE_FORGOT_PASSWORD)
+                ->latest('created_at')
+                ->first();
 
-            return ApiResponse::error(
-                'Unable to send the verification email right now. Please try again later.',
-                500,
-                null,
-                'EMAIL_DELIVERY_FAILED'
+            if ($latestOtp && $latestOtp->created_at->diffInSeconds(now()) < 60) {
+                $remaining = 60 - $latestOtp->created_at->diffInSeconds(now());
+
+                return ApiResponse::error(
+                    "Please wait {$remaining} seconds before requesting a new OTP.",
+                    429,
+                    null,
+                    'THROTTLED'
+                );
+            }
+
+            // Capture exact existing OTP generation IDs BEFORE inserting the new OTP (prevents out-of-order invalidation)
+            $previousOtpIds = EmailOtp::where('email', $email)
+                ->where('purpose', EmailOtp::PURPOSE_FORGOT_PASSWORD)
+                ->whereNull('consumed_at')
+                ->pluck('id')
+                ->all();
+
+            // Generate fresh 6-digit OTP (5-minute expiration); keep previous OTPs valid until SMTP accepts
+            $otp = (string) random_int(100000, 999999);
+            $otpRecord = EmailOtp::create([
+                'email' => $email,
+                'purpose' => EmailOtp::PURPOSE_FORGOT_PASSWORD,
+                'code_hash' => Hash::make($otp),
+                'expires_at' => now()->addMinutes(5),
+                'attempts' => 0,
+                'created_at' => now(),
+            ]);
+
+            $sendResult = app(EmailManagerService::class)->send(
+                'noreply',
+                $email,
+                new SendOtpMail($otp, EmailOtp::PURPOSE_FORGOT_PASSWORD, 5),
+                [
+                    'category' => 'OTP_FORGOT_PASSWORD',
+                    'user_id' => (string) $user->id,
+                    'related_type' => 'email_otp',
+                    'related_id' => (string) $otpRecord->id,
+                    'contains_sensitive_secret' => true,
+                    'subject_hint' => 'Reset Your NubiBilling Password',
+                    'throw_on_failure' => false,
+                ]
             );
+
+            if (! $sendResult['accepted']) {
+                // Ambiguous outcome: email may already be delivered — preserve BOTH new and old OTPs!
+                if ($sendResult['outcome'] === \App\Models\EmailMessage::SMTP_AMBIGUOUS) {
+                    Log::warning('Forgot password OTP delivery outcome ambiguous; preserving OTP generation', [
+                        'event' => 'otp_forgot_password_ambiguous',
+                        'purpose' => EmailOtp::PURPOSE_FORGOT_PASSWORD,
+                    ]);
+
+                    return ApiResponse::success(
+                        ['email' => $email, 'expiresInMinutes' => 5],
+                        'If you do not receive a verification code shortly, please try again after the cooldown.'
+                    );
+                }
+
+                Log::error('Forgot password OTP delivery failed', [
+                    'event' => 'otp_forgot_password_failed',
+                    'purpose' => EmailOtp::PURPOSE_FORGOT_PASSWORD,
+                    'outcome' => $sendResult['outcome'],
+                ]);
+                $otpRecord->delete();
+
+                return ApiResponse::error(
+                    'Unable to send the verification email right now. Please try again later.',
+                    500,
+                    null,
+                    'EMAIL_DELIVERY_FAILED'
+                );
+            }
+
+            // Invalidate ONLY the exact older generation IDs captured before sending (never newer OTPs!)
+            if ($previousOtpIds !== []) {
+                EmailOtp::whereIn('id', $previousOtpIds)
+                    ->whereNull('consumed_at')
+                    ->update(['consumed_at' => now()]);
+            }
+
+            // Never expose OTP or debug_otp in the response
+            $responseData = [
+                'email' => $email,
+                'expiresInMinutes' => 5,
+            ];
+
+            return ApiResponse::success(
+                $responseData,
+                'Password reset verification code sent to your registered email address.'
+            );
+        } finally {
+            $lock->release();
         }
-
-        // Never expose OTP or debug_otp in the response
-        $responseData = [
-            'email' => $email,
-            'expiresInMinutes' => 5,
-        ];
-
-        return ApiResponse::success(
-            $responseData,
-            'Password reset verification code sent to your registered email address.'
-        );
     }
 
     /**
@@ -548,7 +794,7 @@ class AuthController extends Controller
             'password' => 'required|string|min:8|max:255',
         ]);
 
-        $email = strtolower(trim($validated['email']));
+        $email = EmailSanitizer::normalizeEmail((string) $validated['email']);
         $otp = trim($validated['otp']);
         $newPassword = $validated['password'];
 
@@ -562,14 +808,14 @@ class AuthController extends Controller
         }
 
         return DB::transaction(function () use ($email, $otp, $newPassword) {
-            $record = EmailOtp::where('email', $email)
+            $unconsumed = EmailOtp::where('email', $email)
                 ->where('purpose', EmailOtp::PURPOSE_FORGOT_PASSWORD)
                 ->whereNull('consumed_at')
-                ->latest('created_at')
+                ->orderByDesc('created_at')
                 ->lockForUpdate()
-                ->first();
+                ->get();
 
-            if (! $record) {
+            if ($unconsumed->isEmpty()) {
                 return ApiResponse::error(
                     'No pending verification code found. Please request a new one.',
                     422,
@@ -578,7 +824,11 @@ class AuthController extends Controller
                 );
             }
 
-            if ($record->isLocked()) {
+            /** @var EmailOtp $latest */
+            $latest = $unconsumed->first();
+            $effectiveAttempts = (int) $unconsumed->sum('attempts');
+
+            if ($latest->isLocked() || $effectiveAttempts >= 5) {
                 return ApiResponse::error(
                     'Verification code locked due to too many failed attempts. Please request a new one.',
                     422,
@@ -587,7 +837,8 @@ class AuthController extends Controller
                 );
             }
 
-            if ($record->isExpired()) {
+            $validCandidates = $unconsumed->filter(static fn (EmailOtp $row): bool => ! $row->isExpired());
+            if ($validCandidates->isEmpty()) {
                 return ApiResponse::error(
                     'Verification code has expired. Please request a new one.',
                     422,
@@ -596,10 +847,12 @@ class AuthController extends Controller
                 );
             }
 
-            if (! Hash::check($otp, $record->code_hash)) {
-                $record->increment('attempts');
-                $record->refresh();
-                if ($record->attempts >= 5) {
+            // Check all unexpired unconsumed generations so a previously delivered OTP stays usable after an ambiguous resend
+            $matched = $validCandidates->first(static fn (EmailOtp $row): bool => Hash::check($otp, $row->code_hash));
+
+            if (! $matched instanceof EmailOtp) {
+                $latest->increment('attempts');
+                if (($effectiveAttempts + 1) >= 5) {
                     return ApiResponse::error(
                         'Maximum verification attempts exceeded. Code has been locked.',
                         422,
@@ -616,8 +869,23 @@ class AuthController extends Controller
                 );
             }
 
-            // OTP is valid, consume it immediately
-            $record->update(['consumed_at' => now()]);
+            // Atomic consumption of matched OTP + atomic invalidation of all sibling unconsumed generations
+            $consumed = EmailOtp::where('id', $matched->id)
+                ->whereNull('consumed_at')
+                ->update(['consumed_at' => now()]);
+            if ($consumed !== 1) {
+                return ApiResponse::error(
+                    'Verification code has already been used. Please request a new one.',
+                    422,
+                    null,
+                    'OTP_INVALID'
+                );
+            }
+
+            EmailOtp::where('email', $email)
+                ->where('purpose', EmailOtp::PURPOSE_FORGOT_PASSWORD)
+                ->whereNull('consumed_at')
+                ->update(['consumed_at' => now()]);
 
             // Securely update user password via PasswordSecurityService
             $user = User::where('email', $email)->first();

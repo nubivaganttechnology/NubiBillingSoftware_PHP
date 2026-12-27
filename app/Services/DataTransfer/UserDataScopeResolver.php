@@ -14,6 +14,12 @@ class UserDataScopeResolver
         'personal_access_tokens',
         'password_reset_tokens',
         'email_otps',
+        'email_mailboxes',
+        'email_messages',
+        'email_recipients',
+        'email_delivery_events',
+        'email_imap_processed_messages',
+        'email_audit_logs',
         'sessions',
         'license_signing_keys',
         'payment_gateway_configs',
@@ -31,6 +37,12 @@ class UserDataScopeResolver
         'password_reset_tokens',
         'personal_access_tokens',
         'email_otps',
+        'email_mailboxes',
+        'email_messages',
+        'email_recipients',
+        'email_delivery_events',
+        'email_imap_processed_messages',
+        'email_audit_logs',
     ];
 
     public const GLOBAL_CATALOGUE_TABLES = [

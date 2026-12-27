@@ -2,6 +2,7 @@
 
 namespace App\Mail;
 
+use App\Mail\Concerns\ResolvesMailerSender;
 use Illuminate\Bus\Queueable;
 use Illuminate\Mail\Mailable;
 use Illuminate\Mail\Mailables\Content;
@@ -10,7 +11,7 @@ use Illuminate\Queue\SerializesModels;
 
 class NewOwnerApprovalAlertMail extends Mailable
 {
-    use Queueable, SerializesModels;
+    use Queueable, ResolvesMailerSender, SerializesModels;
 
     /**
      * Create a new message instance.
@@ -29,6 +30,7 @@ class NewOwnerApprovalAlertMail extends Mailable
     public function envelope(): Envelope
     {
         return new Envelope(
+            from: $this->resolveMailerFromAddress('info'),
             subject: "New Owner Account Awaiting Approval: {$this->applicantName}",
         );
     }

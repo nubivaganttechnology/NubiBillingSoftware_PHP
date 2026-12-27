@@ -2,6 +2,7 @@
 
 namespace App\Mail;
 
+use App\Mail\Concerns\ResolvesMailerSender;
 use Illuminate\Bus\Queueable;
 use Illuminate\Mail\Mailable;
 use Illuminate\Mail\Mailables\Content;
@@ -10,7 +11,7 @@ use Illuminate\Queue\SerializesModels;
 
 class NewComplaintAlertMail extends Mailable
 {
-    use Queueable, SerializesModels;
+    use Queueable, ResolvesMailerSender, SerializesModels;
 
     /**
      * Create a new message instance.
@@ -38,7 +39,11 @@ class NewComplaintAlertMail extends Mailable
      */
     public function envelope(): Envelope
     {
+        $supportAddress = $this->resolveMailerFromAddress('support');
+
         return new Envelope(
+            from: $supportAddress,
+            replyTo: $supportAddress !== null ? [$supportAddress] : [],
             subject: "[{$this->priority}] New Support Complaint {$this->complaintCode}: {$this->subjectLine}",
         );
     }

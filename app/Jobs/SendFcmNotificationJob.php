@@ -26,6 +26,7 @@ class SendFcmNotificationJob implements ShouldQueue
         public readonly array $data = [],
         public readonly ?string $businessId = null,
         public readonly bool $persistInApp = true,
+        public readonly bool $rethrowOnFailure = false,
     ) {}
 
     /**
@@ -70,6 +71,12 @@ class SendFcmNotificationJob implements ShouldQueue
 
     public function handle(FcmService $fcmService, ?InAppNotificationService $inApp = null): void
     {
+        // Execution-time kill switch strictly for email monitoring FCM alerts (leaves all other notifications untouched)
+        if (($this->data['category'] ?? '') === 'EMAIL_MONITORING'
+            && (! (bool) config('mail.monitoring.enabled', false) || ! (bool) config('mail.monitoring.fcm_alerts_enabled', false))) {
+            return;
+        }
+
         $inAppService = $inApp ?? app(InAppNotificationService::class);
         $category = isset($this->data['category']) ? (string) $this->data['category'] : null;
         $dedupeKey = isset($this->data['dedupe_key']) && $this->data['dedupe_key'] !== ''
@@ -142,6 +149,10 @@ class SendFcmNotificationJob implements ShouldQueue
                 'user_count' => is_array($this->userIds) ? count($this->userIds) : 0,
                 'title' => $this->title,
             ]);
+
+            if ($this->rethrowOnFailure ?? false) {
+                throw $e;
+            }
         }
     }
 }

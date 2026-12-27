@@ -151,4 +151,125 @@ return [
         'name' => env('MAIL_FROM_NAME', env('APP_NAME', 'Laravel')),
     ],
 
+    /*
+    |--------------------------------------------------------------------------
+    | Email Management, IMAP Sync & Delivery Monitoring
+    |--------------------------------------------------------------------------
+    |
+    | Controlled via environment variables with safe rollout defaults.
+    | Credentials are NEVER persisted in database tables or exposed in UI.
+    |
+    */
+    'monitoring' => [
+        'enabled' => filter_var(env('EMAIL_MONITORING_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'sent_archive_enabled' => filter_var(env('EMAIL_SENT_ARCHIVE_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'bounce_monitor_enabled' => filter_var(env('EMAIL_BOUNCE_MONITOR_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'auto_retry_enabled' => filter_var(env('EMAIL_AUTO_RETRY_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'manual_retry_enabled' => filter_var(env('EMAIL_MANUAL_RETRY_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'fcm_alerts_enabled' => filter_var(env('EMAIL_FCM_ALERTS_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+
+        'message_id_domain' => $nonEmptyEnv(
+            'EMAIL_MESSAGE_ID_DOMAIN',
+            parse_url((string) env('APP_URL', ''), PHP_URL_HOST) ?: null
+        ),
+        'tracking_header' => 'X-NubiBill-Tracking-Id',
+
+        'spool_disk' => $nonEmptyEnv('EMAIL_ARCHIVE_SPOOL_DISK', 'private'),
+        'spool_directory' => 'email-archive',
+
+        'imap' => [
+            'driver' => strtolower((string) $nonEmptyEnv('EMAIL_IMAP_DRIVER', 'auto')),
+            'connect_timeout_seconds' => max(3, (int) env('EMAIL_IMAP_CONNECT_TIMEOUT', 10)),
+            'read_timeout_seconds' => max(5, (int) env('EMAIL_IMAP_READ_TIMEOUT', 15)),
+            'verify_peer' => filter_var(env('EMAIL_IMAP_VERIFY_PEER', true), FILTER_VALIDATE_BOOLEAN),
+            'verify_peer_name' => filter_var(env('EMAIL_IMAP_VERIFY_PEER_NAME', true), FILTER_VALIDATE_BOOLEAN),
+            'ca_file' => $nonEmptyEnv('EMAIL_IMAP_CA_FILE'),
+            'batch_size' => max(1, min(200, (int) env('EMAIL_IMAP_BATCH_SIZE', 50))),
+            'max_bounce_bytes' => max(65536, (int) env('EMAIL_IMAP_MAX_BOUNCE_BYTES', 2 * 1024 * 1024)),
+            'max_archive_bytes' => max(65536, (int) env('EMAIL_IMAP_MAX_ARCHIVE_BYTES', 10 * 1024 * 1024)),
+            'sync_lock_seconds' => max(60, (int) env('EMAIL_IMAP_LOCK_SECONDS', 300)),
+            // Comma-separated authserv-id hostnames written by YOUR trusted receiving MX (empty = fail closed / UNVERIFIED)
+            'trusted_authserv_ids' => array_values(array_filter(array_map(
+                static fn (string $host): string => strtolower(trim($host)),
+                explode(',', (string) env('EMAIL_TRUSTED_AUTHSERV_IDS', ''))
+            ), static fn (string $host): bool => $host !== '')),
+        ],
+
+        'retry' => [
+            'max_attempts' => max(1, min(10, (int) env('EMAIL_RETRY_MAX_ATTEMPTS', 3))),
+            'payload_ttl_hours' => max(1, (int) env('EMAIL_RETRY_PAYLOAD_TTL_HOURS', 72)),
+            'backoff_minutes' => [5, 15, 60],
+            'archive_max_attempts' => max(1, min(10, (int) env('EMAIL_ARCHIVE_MAX_ATTEMPTS', 5))),
+            'archive_backoff_minutes' => [5, 15, 30, 60, 180],
+        ],
+
+        'retention' => [
+            'spool_failed_days' => max(1, (int) env('EMAIL_RETENTION_SPOOL_FAILED_DAYS', 7)),
+            'events_days' => max(7, (int) env('EMAIL_RETENTION_EVENTS_DAYS', 180)),
+            'messages_days' => max(30, (int) env('EMAIL_RETENTION_MESSAGES_DAYS', 365)),
+            'imap_cursor_days' => max(30, (int) env('EMAIL_RETENTION_IMAP_CURSOR_DAYS', 180)),
+        ],
+
+        'alerts' => [
+            'hard_bounce_spike_threshold' => max(1, (int) env('EMAIL_ALERT_HARD_BOUNCE_THRESHOLD', 3)),
+            'hard_bounce_window_minutes' => max(5, (int) env('EMAIL_ALERT_HARD_BOUNCE_WINDOW_MINUTES', 60)),
+            'imap_failure_threshold' => max(1, (int) env('EMAIL_ALERT_IMAP_FAILURE_THRESHOLD', 3)),
+            'dedupe_minutes' => max(5, (int) env('EMAIL_ALERT_DEDUPE_MINUTES', 60)),
+            'critical_categories' => [
+                'SUBSCRIPTION_BILL',
+                'SUBSCRIPTION_LIFECYCLE',
+                'ADMIN_ALERT_OWNER',
+                'ADMIN_ALERT_COMPLAINT',
+            ],
+        ],
+
+        'mailboxes' => [
+            'info' => [
+                'key' => 'info',
+                'address' => $nonEmptyEnv('MAIL_INFO_FROM_ADDRESS', $nonEmptyEnv('MAIL_INFO_USERNAME')),
+                'sent_archive_enabled' => true,
+                'bounce_monitor_enabled' => true,
+                'auto_retry_enabled' => false,
+                'persist_body_enabled' => false,
+                'imap_host' => $nonEmptyEnv('MAIL_INFO_IMAP_HOST', $nonEmptyEnv('MAIL_INFO_HOST')),
+                'imap_port' => (int) $nonEmptyEnv('MAIL_INFO_IMAP_PORT', 993),
+                'imap_encryption' => strtolower((string) $nonEmptyEnv('MAIL_INFO_IMAP_ENCRYPTION', 'ssl')),
+                'imap_username' => $nonEmptyEnv('MAIL_INFO_IMAP_USERNAME', $nonEmptyEnv('MAIL_INFO_USERNAME')),
+                'imap_password' => $nonEmptyEnv('MAIL_INFO_IMAP_PASSWORD', $nonEmptyEnv('MAIL_INFO_PASSWORD')),
+                'inbox_folder' => $nonEmptyEnv('MAIL_INFO_IMAP_INBOX_FOLDER', 'INBOX'),
+                'sent_folder' => $nonEmptyEnv('MAIL_INFO_IMAP_SENT_FOLDER', 'Sent'),
+            ],
+            'support' => [
+                'key' => 'support',
+                'address' => $nonEmptyEnv('MAIL_SUPPORT_FROM_ADDRESS', $nonEmptyEnv('MAIL_SUPPORT_USERNAME')),
+                'sent_archive_enabled' => true,
+                'bounce_monitor_enabled' => true,
+                'auto_retry_enabled' => false,
+                'persist_body_enabled' => false,
+                'imap_host' => $nonEmptyEnv('MAIL_SUPPORT_IMAP_HOST', $nonEmptyEnv('MAIL_SUPPORT_HOST')),
+                'imap_port' => (int) $nonEmptyEnv('MAIL_SUPPORT_IMAP_PORT', 993),
+                'imap_encryption' => strtolower((string) $nonEmptyEnv('MAIL_SUPPORT_IMAP_ENCRYPTION', 'ssl')),
+                'imap_username' => $nonEmptyEnv('MAIL_SUPPORT_IMAP_USERNAME', $nonEmptyEnv('MAIL_SUPPORT_USERNAME')),
+                'imap_password' => $nonEmptyEnv('MAIL_SUPPORT_IMAP_PASSWORD', $nonEmptyEnv('MAIL_SUPPORT_PASSWORD')),
+                'inbox_folder' => $nonEmptyEnv('MAIL_SUPPORT_IMAP_INBOX_FOLDER', 'INBOX'),
+                'sent_folder' => $nonEmptyEnv('MAIL_SUPPORT_IMAP_SENT_FOLDER', 'Sent'),
+            ],
+            'noreply' => [
+                'key' => 'noreply',
+                'address' => $nonEmptyEnv('MAIL_NOREPLY_FROM_ADDRESS', $nonEmptyEnv('MAIL_NOREPLY_USERNAME')),
+                'sent_archive_enabled' => false,
+                'bounce_monitor_enabled' => true,
+                'auto_retry_enabled' => false,
+                'persist_body_enabled' => false,
+                'imap_host' => $nonEmptyEnv('MAIL_NOREPLY_IMAP_HOST', $nonEmptyEnv('MAIL_NOREPLY_HOST')),
+                'imap_port' => (int) $nonEmptyEnv('MAIL_NOREPLY_IMAP_PORT', 993),
+                'imap_encryption' => strtolower((string) $nonEmptyEnv('MAIL_NOREPLY_IMAP_ENCRYPTION', 'ssl')),
+                'imap_username' => $nonEmptyEnv('MAIL_NOREPLY_IMAP_USERNAME', $nonEmptyEnv('MAIL_NOREPLY_USERNAME')),
+                'imap_password' => $nonEmptyEnv('MAIL_NOREPLY_IMAP_PASSWORD', $nonEmptyEnv('MAIL_NOREPLY_PASSWORD')),
+                'inbox_folder' => $nonEmptyEnv('MAIL_NOREPLY_IMAP_INBOX_FOLDER', 'INBOX'),
+                'sent_folder' => $nonEmptyEnv('MAIL_NOREPLY_IMAP_SENT_FOLDER', 'Sent'),
+            ],
+        ],
+    ],
+
 ];

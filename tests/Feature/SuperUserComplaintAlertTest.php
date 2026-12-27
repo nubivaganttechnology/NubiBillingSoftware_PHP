@@ -306,11 +306,6 @@ class SuperUserComplaintAlertTest extends TestCase
             ->with(Mockery::type(NewComplaintAlertMail::class))
             ->andThrow(new RuntimeException('SMTP timeout'));
 
-        Mail::shouldReceive('to')
-            ->once()
-            ->with(['alerts@nubibilling.com'])
-            ->andReturn($pendingMail);
-
         $supportPendingMail = Mockery::mock();
         $supportPendingMail->shouldReceive('send')
             ->once()
@@ -319,11 +314,15 @@ class SuperUserComplaintAlertTest extends TestCase
         $supportMailer = Mockery::mock();
         $supportMailer->shouldReceive('to')
             ->once()
+            ->with(['alerts@nubibilling.com'])
+            ->andReturn($pendingMail);
+        $supportMailer->shouldReceive('to')
+            ->once()
             ->with($reporter->email)
             ->andReturn($supportPendingMail);
 
         Mail::shouldReceive('mailer')
-            ->once()
+            ->twice()
             ->with('support')
             ->andReturn($supportMailer);
 

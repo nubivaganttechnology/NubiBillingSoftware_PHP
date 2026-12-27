@@ -15,3 +15,15 @@ Schedule::command('subscriptions:send-alerts')
 Schedule::command('subscriptions:reconcile-pending-payments')
     ->everyFiveMinutes()
     ->withoutOverlapping();
+
+Schedule::command('emails:sync-imap')
+    ->everyFifteenMinutes()
+    ->withoutOverlapping(20);
+
+Schedule::command('emails:process-retries')
+    ->everyFifteenMinutes()
+    ->withoutOverlapping(10);
+
+Schedule::command('emails:prune-retention')
+    ->dailyAt('03:15')
+    ->withoutOverlapping(30);
