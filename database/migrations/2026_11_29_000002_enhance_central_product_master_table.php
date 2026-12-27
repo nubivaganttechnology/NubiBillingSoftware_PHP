@@ -85,14 +85,14 @@ return new class extends Migration
         });
 
         // Ensure text type for long fields
-        DB::statement("ALTER TABLE central_product_master_verified 
-            MODIFY coverage TEXT NULL,
-            MODIFY warranty TEXT NULL,
-            MODIFY drying_recoat_time TEXT NULL,
-            MODIFY series_or_variant TEXT NULL,
-            MODIFY finish TEXT NULL,
-            MODIFY colour TEXT NULL
-        ");
+        Schema::table('central_product_master_verified', function (Blueprint $table) {
+            $table->text('coverage')->nullable()->change();
+            $table->text('warranty')->nullable()->change();
+            $table->text('drying_recoat_time')->nullable()->change();
+            $table->text('series_or_variant')->nullable()->change();
+            $table->text('finish')->nullable()->change();
+            $table->text('colour')->nullable()->change();
+        });
 
         // Fast server-side backfill from existing payload JSON
         DB::statement("
